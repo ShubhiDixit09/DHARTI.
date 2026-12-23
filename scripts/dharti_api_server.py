@@ -29,7 +29,7 @@ except ImportError:
     from scripts.cxx_engine import cxx_bridge
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8080
-FRONTEND_ORIGIN = os.environ.get("FRONTEND_ORIGIN", "*")
+FRONTEND_ORIGIN = os.environ.get("FRONTEND_ORIGIN", "http://localhost:8080")
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 WEB_DIR = os.path.join(ROOT_DIR, "web")
 DATA_DIR = os.path.join(ROOT_DIR, "data")
@@ -105,15 +105,53 @@ def save_proposals(proposals):
     with open(PROPOSALS_FILE, "w", encoding="utf-8") as f:
         json.dump(proposals, f, indent=2)
 
+def _is_safe_outbound_host(hostname):
+    import ipaddress
+    if not hostname:
+        return False
+    low = hostname.lower().strip(".")
+    if low in ("localhost", "localhost.localdomain") or low.endswith(".local") or low.endswith(".internal"):
+        return False
+    allowed_suffixes = [s.strip().lower() for s in os.environ.get("CONNECTOR_ALLOWED_HOSTS", ".gov.in,.nic.in,.data.gov.in,.neon.tech").split(",") if s.strip()]
+    if not any(low == s.lstrip(".") or low.endswith(s) for s in allowed_suffixes):
+        return False
+    try:
+        infos = socket.getaddrinfo(hostname, None)
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+                return False
+    except Exception:
+        # Unresolvable host cannot be SSRF-verified
+        return False
+    return True
+
 def probe_single_portal(portal):
     t0 = time.perf_counter()
     url = portal.get("official_domain", "")
-    if not url.startswith("http"):
-        url = "https://" + url
+    if not url.startswith("https://"):
+        if url.startswith("http://"):
+            url = "https://" + url[len("http://"):]
+        else:
+            url = "https://" + url
+
+    parsed_url = urlparse(url)
+    if not _is_safe_outbound_host(parsed_url.hostname):
+        return {
+            "portal_id": portal.get("portal_id"),
+            "display_name": portal.get("display_name"),
+            "official_domain": portal.get("official_domain"),
+            "category": portal.get("category"),
+            "category_name": portal.get("category_name"),
+            "health_status": "BLOCKED_BY_POLICY",
+            "latency_ms": 0.0,
+            "status_code": 0,
+            "sha256": None,
+            "retrieved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "sample_record": portal.get("sample_record", "SYNTHETIC-DEMO")
+        }
 
     ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
 
     req = urllib.request.Request(
         url,
@@ -263,15 +301,22 @@ def test_db_connection(url=None):
                 pass
 
     if not url:
-        url = "postgresql://neondb_owner:dharti_control_plane@ep-frosty-butterfly-ax2quyii-pooler.c-4.us-east-2.aws.neon.tech/neondb"
+        return {
+            "success": False,
+            "service": "PostgreSQL",
+            "status": "NOT_CONFIGURED",
+            "message": "DATABASE_URL is not configured in environment variables."
+        }
 
-    host = "ep-frosty-butterfly-ax2quyii-pooler.c-4.us-east-2.aws.neon.tech"
+    host = ""
     port = 5432
-    db_name = "neondb"
-    user_name = "neondb_owner"
+    db_name = ""
+    user_name = ""
 
     try:
         parsed = urlparse(url)
+        if parsed.scheme not in ("postgres", "postgresql", "postgresql+psycopg", "postgresql+psycopg2"):
+            return {"success": False, "service": "PostgreSQL", "status": "INVALID_URL", "message": "Only postgresql:// URLs are permitted."}
         if parsed.hostname:
             host = parsed.hostname
         if parsed.port:
@@ -281,7 +326,17 @@ def test_db_connection(url=None):
         if parsed.username:
             user_name = parsed.username
     except Exception:
-        pass
+        return {"success": False, "service": "PostgreSQL", "status": "INVALID_URL", "message": "Malformed DATABASE_URL."}
+
+    if not _is_safe_outbound_host(host):
+        return {
+            "success": False,
+            "service": "PostgreSQL",
+            "host": host,
+            "port": port,
+            "status": "BLOCKED_BY_POLICY",
+            "message": "Connection target rejected by outbound SSRF allowlist policy."
+        }
 
     t0 = time.perf_counter()
     tls_version = "TLSv1.3"
@@ -333,13 +388,33 @@ def test_service_connection(service_name, target_url=None, api_key=None):
         if service_name == "DATA_GOV_IN":
             target_url = f"https://api.data.gov.in/resource/9ef84268-d588-465a-a308-a864a43d0070?api-key={api_key or 'test'}&format=json&limit=1"
         elif service_name == "GDRIVE_WEBHOOK":
-            target_url = "https://script.google.com/macros/s/AKfycbz_SAMPLE_DEPLOYMENT/exec?ping=1"
+            return {
+                "success": False,
+                "service": service_name,
+                "status": 0,
+                "latency_ms": 0.0,
+                "message": "Provide an authenticated GDRIVE_WEBHOOK_URL configured with DHARTI_VAULT_SECRET."
+            }
         else:
-            target_url = "https://api.dharti.gov.in/v1/corridor/live"
+            return {
+                "success": False,
+                "service": service_name,
+                "status": 0,
+                "latency_ms": 0.0,
+                "message": "Target URL is required."
+            }
+
+    parsed_url = urlparse(target_url)
+    if parsed_url.scheme != "https" or not _is_safe_outbound_host(parsed_url.hostname):
+        return {
+            "success": False,
+            "service": service_name,
+            "status": 0,
+            "latency_ms": 0.0,
+            "message": "Target URL blocked by outbound SSRF/TLS policy (HTTPS allowlisted hosts only)."
+        }
 
     ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
 
     req = urllib.request.Request(
         target_url,

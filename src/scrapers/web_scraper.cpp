@@ -10,8 +10,26 @@
 #include <algorithm>
 #include <future>
 
+#if !defined(_WIN32) && !defined(_WIN64)
+#include <unistd.h>
+#include <sys/wait.h>
+#endif
+
 namespace dharti {
 namespace scrapers {
+
+static bool is_safe_remote_https_url(const std::string& url) {
+    if (url.rfind("https://", 0) != 0) return false;
+    if (url.size() > 2048) return false;
+    for (unsigned char c : url) {
+        if (c <= 0x20 || c == 0x7f || c == '"' || c == '\'' ||
+            c == '`' || c == '$' || c == ';' || c == '|' || c == '&' ||
+            c == '<' || c == '>' || c == '\\') {
+            return false;
+        }
+    }
+    return true;
+}
 
 static std::string to_lower_str(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
@@ -673,22 +691,24 @@ ScrapedObservation WebScraper::fetch_url(
     obs.retrieved_at = current_iso_utc();
 
     if (timeout_sec <= 0) timeout_sec = m_default_timeout;
+    if (timeout_sec > 60) timeout_sec = 60;
 
-    // Execute native curl with resilient TLS, browser user-agent, and timeout
-#if defined(_WIN32) || defined(_WIN64)
-    std::string cmd = "curl.exe -k -s -i -m " + std::to_string(timeout_sec) +
-                      " -A \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/128.0.0.0\" \"" +
-                      url + "\"";
-    FILE* pipe = _popen(cmd.c_str(), "r");
-#else
-    std::string cmd = "curl -k -s -i -m " + std::to_string(timeout_sec) +
-                      " -A \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/128.0.0.0\" \"" +
-                      url + "\"";
-    FILE* pipe = popen(cmd.c_str(), "r");
-#endif
+    if (!is_safe_remote_https_url(url)) {
+        obs.success = false;
+        obs.http_status = 0;
+        obs.error_message = "Rejected unsafe URL: only sanitized https:// URLs are permitted.";
+        auto t1 = std::chrono::high_resolution_clock::now();
+        obs.latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return obs;
+    }
 
-    std::array<char, 1024> buffer;
+    // Enforce verified TLS (never pass -k) and avoid shell interpolation.
     std::string response;
+    int exit_code = -1;
+#if defined(_WIN32) || defined(_WIN64)
+    std::string cmd = "curl.exe -sS -i -m " + std::to_string(timeout_sec) +
+                      " -A \"DHARTI-Adapter/2.0\" \"" + url + "\"";
+    FILE* pipe = _popen(cmd.c_str(), "r");
     if (!pipe) {
         obs.success = false;
         obs.error_message = "Failed to launch curl process";
@@ -696,14 +716,59 @@ ScrapedObservation WebScraper::fetch_url(
         obs.latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         return obs;
     }
-
+    std::array<char, 1024> buffer;
     while (fgets(buffer.data(), buffer.size(), pipe) != nullptr) {
         response += buffer.data();
     }
-#if defined(_WIN32) || defined(_WIN64)
-    int exit_code = _pclose(pipe);
+    exit_code = _pclose(pipe);
 #else
-    int exit_code = pclose(pipe);
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        obs.success = false;
+        obs.error_message = "Failed to create pipe for curl process";
+        auto t1 = std::chrono::high_resolution_clock::now();
+        obs.latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return obs;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        std::string timeout_str = std::to_string(timeout_sec);
+        char* const argv[] = {
+            const_cast<char*>("curl"),
+            const_cast<char*>("-sS"),
+            const_cast<char*>("-i"),
+            const_cast<char*>("-m"),
+            const_cast<char*>(timeout_str.c_str()),
+            const_cast<char*>("-A"),
+            const_cast<char*>("DHARTI-Adapter/2.0"),
+            const_cast<char*>(url.c_str()),
+            nullptr
+        };
+        execvp("curl", argv);
+        _exit(127);
+    } else if (pid > 0) {
+        close(pipefd[1]);
+        std::array<char, 1024> buffer;
+        ssize_t n;
+        while ((n = read(pipefd[0], buffer.data(), buffer.size())) > 0) {
+            response.append(buffer.data(), static_cast<size_t>(n));
+        }
+        close(pipefd[0]);
+        int status = 0;
+        waitpid(pid, &status, 0);
+        exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    } else {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        obs.success = false;
+        obs.error_message = "Failed to fork curl process";
+        auto t1 = std::chrono::high_resolution_clock::now();
+        obs.latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return obs;
+    }
 #endif
 
     auto t1 = std::chrono::high_resolution_clock::now();

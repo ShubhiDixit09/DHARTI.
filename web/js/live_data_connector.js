@@ -24,7 +24,7 @@ class LiveDataConnector {
       dataGovInApiKey: "",
       gdriveApiKey: "",
       gdriveWebhookUrl: "",
-      neonDbUrl: "postgresql://neondb_owner:dharti_control_plane@ep-pooler.neon.tech/neondb",
+      neonDbUrl: "",
       customApiEndpoint: "https://api.dharti.gov.in/v1/corridor/live",
       customApiAuthType: "Bearer",
       customApiKey: ""
@@ -139,7 +139,7 @@ class LiveDataConnector {
     } else if (serviceName === "NEON_DB") {
       // Serverless health endpoint check
       const inputEl = typeof document !== "undefined" ? document.getElementById("cfg-neon-db-url") : null;
-      const url = (inputEl && inputEl.value.trim()) || this.config.neonDbUrl || "postgresql://neondb_owner:dharti_control_plane@ep-pooler.neon.tech/neondb";
+      const url = (inputEl && inputEl.value.trim()) || this.config.neonDbUrl || "";
 
       try {
         const res = await fetch("/api/connectors/test-db", {

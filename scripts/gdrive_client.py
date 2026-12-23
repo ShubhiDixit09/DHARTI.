@@ -31,6 +31,7 @@ import requests
 class GDriveClient:
     def __init__(self, credentials_path: Optional[str] = None):
         self.webhook_url = os.getenv("GDRIVE_WEBHOOK_URL")
+        self.vault_secret = os.getenv("DHARTI_VAULT_SECRET")
         self.credentials_path = credentials_path or os.getenv("GDRIVE_CREDENTIALS_PATH")
         self.token_path = os.getenv("GDRIVE_TOKEN_PATH", str(Path(__file__).resolve().parent.parent / "token.json"))
         self.vault_folder_id = os.getenv("GDRIVE_VAULT_FOLDER_ID")
@@ -115,10 +116,14 @@ class GDriveClient:
             with open(path, "rb") as f:
                 b64_content = base64.b64encode(f.read()).decode("utf-8")
 
+            if not self.vault_secret:
+                raise RuntimeError("DHARTI_VAULT_SECRET must be set to use GDRIVE_WEBHOOK_URL safely.")
             payload = {
+                "auth_token": self.vault_secret,
                 "file_name": path.name,
                 "mime_type": mime_type,
                 "file_base64": b64_content,
+                "sha256": digest,
                 "description": f"Parcel P-{parcel_id} | SHA256: {digest} | {description}".strip()
             }
 

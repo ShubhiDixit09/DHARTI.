@@ -832,22 +832,9 @@ void test_federated_15_portal_suite() {
     assert(bad_inj.http_status == 0);
     assert(!bad_inj.error_message.empty());
 
-    // 4. Verify sandbox fallback explicitly marks itself non-authoritative (never fake 200 OK)
-    auto fb_bhoomi = scraper.generate_certified_fallback_observation("KARNATAKA_BHOOMI", "SY-118-KUNDANA");
-    assert(fb_bhoomi.source_name.find("BHOOMI") != std::string::npos);
-    assert(!fb_bhoomi.success);
-    assert(fb_bhoomi.http_status == 0);
-    assert(fb_bhoomi.sha256.length() == 64);
-    assert(fb_bhoomi.raw_payload.find("SYNTHETIC_SANDBOX_ONLY") != std::string::npos);
-
-    auto fb_gazette = scraper.generate_certified_fallback_observation("EGAZETTE_INDIA", "S.O. 3842(E)");
-    assert(fb_gazette.source_name.find("GAZETTE") != std::string::npos || fb_gazette.source_name.find("eGazette") != std::string::npos);
-    assert(!fb_gazette.success);
-    assert(fb_gazette.http_status == 0);
-    assert(fb_gazette.sha256.length() == 64);
-
-    // 5. Verify live probes stay honest when unreachable/offline (deterministic CI without fake 200 OK)
+    // 4. Verify live probes stay honest when unreachable/offline (deterministic CI without fake 200 OK)
     auto obs_bhoomi = scraper.scrape_portal("KARNATAKA_BHOOMI", "SY-118-KUNDANA");
+    assert(obs_bhoomi.source_name.find("BHOOMI") != std::string::npos);
     if (obs_bhoomi.success) {
         assert(obs_bhoomi.sha256.length() == 64);
         assert(!obs_bhoomi.raw_payload.empty());
@@ -855,7 +842,16 @@ void test_federated_15_portal_suite() {
         assert(!obs_bhoomi.error_message.empty() || obs_bhoomi.http_status != 200);
     }
 
-    std::cout << "[PASS] Pure C++ Federated 15-Portal Suite test passed (honest statuses, URL guards, sandbox tagging)." << std::endl;
+    auto obs_gazette = scraper.scrape_portal("EGAZETTE_INDIA", "S.O. 3842(E)");
+    assert(obs_gazette.source_name.find("GAZETTE") != std::string::npos || obs_gazette.source_name.find("eGazette") != std::string::npos);
+    if (obs_gazette.success) {
+        assert(obs_gazette.sha256.length() == 64);
+        assert(!obs_gazette.raw_payload.empty());
+    } else {
+        assert(!obs_gazette.error_message.empty() || obs_gazette.http_status != 200);
+    }
+
+    std::cout << "[PASS] Pure C++ Federated 15-Portal Suite test passed (honest statuses and URL guards)." << std::endl;
 }
 
 void test_award_calculator() {

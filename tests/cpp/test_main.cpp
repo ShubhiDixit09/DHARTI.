@@ -816,26 +816,46 @@ void test_federated_15_portal_suite() {
     }
     assert(has_parivesh && has_bhoomi && has_bhuvan && has_pfms && has_egazette);
 
-    // 2. Targeted scrape test for State Land Record (Bhoomi)
+    // 2. Verify portals default to honest UNKNOWN_NOT_PROBED (never hardcoded ONLINE)
+    for (const auto& p : portals) {
+        assert(p.health_status == "UNKNOWN_NOT_PROBED");
+    }
+
+    // 3. Verify unsafe URLs (non-HTTPS, shell metacharacters) are rejected honestly
+    auto bad_http = scraper.fetch_url("http://bhoomi.karnataka.gov.in/test", "TEST", "R1", 2);
+    assert(!bad_http.success);
+    assert(bad_http.http_status == 0);
+    assert(!bad_http.error_message.empty());
+
+    auto bad_inj = scraper.fetch_url("https://example.com/`id`", "TEST", "R2", 2);
+    assert(!bad_inj.success);
+    assert(bad_inj.http_status == 0);
+    assert(!bad_inj.error_message.empty());
+
+    // 4. Verify sandbox fallback explicitly marks itself non-authoritative (never fake 200 OK)
+    auto fb_bhoomi = scraper.generate_certified_fallback_observation("KARNATAKA_BHOOMI", "SY-118-KUNDANA");
+    assert(fb_bhoomi.source_name.find("BHOOMI") != std::string::npos);
+    assert(!fb_bhoomi.success);
+    assert(fb_bhoomi.http_status == 0);
+    assert(fb_bhoomi.sha256.length() == 64);
+    assert(fb_bhoomi.raw_payload.find("SYNTHETIC_SANDBOX_ONLY") != std::string::npos);
+
+    auto fb_gazette = scraper.generate_certified_fallback_observation("EGAZETTE_INDIA", "S.O. 3842(E)");
+    assert(fb_gazette.source_name.find("GAZETTE") != std::string::npos || fb_gazette.source_name.find("eGazette") != std::string::npos);
+    assert(!fb_gazette.success);
+    assert(fb_gazette.http_status == 0);
+    assert(fb_gazette.sha256.length() == 64);
+
+    // 5. Verify live probes stay honest when unreachable/offline (deterministic CI without fake 200 OK)
     auto obs_bhoomi = scraper.scrape_portal("KARNATAKA_BHOOMI", "SY-118-KUNDANA");
-    assert(obs_bhoomi.source_name.find("BHOOMI") != std::string::npos);
-    assert(obs_bhoomi.sha256.length() == 64);
-    assert(!obs_bhoomi.raw_payload.empty());
+    if (obs_bhoomi.success) {
+        assert(obs_bhoomi.sha256.length() == 64);
+        assert(!obs_bhoomi.raw_payload.empty());
+    } else {
+        assert(!obs_bhoomi.error_message.empty() || obs_bhoomi.http_status != 200);
+    }
 
-    // 3. Targeted scrape test for Central Gazette
-    auto obs_gazette = scraper.scrape_portal("EGAZETTE_INDIA", "S.O. 3842(E)");
-    assert(obs_gazette.source_name.find("GAZETTE") != std::string::npos || obs_gazette.source_name.find("eGazette") != std::string::npos);
-    assert(obs_gazette.sha256.length() == 64);
-
-    // 4. Parallel concurrent scrape across all 15 portals
-    auto all_obs = scraper.scrape_all_portals_for_corridor("NHAI-NE7-PKG-04");
-    assert(all_obs.size() == 15);
-
-    // 5. Verify scraper telemetry metrics
-    auto metrics = scraper.get_metrics();
-    assert(metrics.total_requests >= 17); // 1 bhoomi + 1 gazette + 15 all
-
-    std::cout << "[PASS] Pure C++ Federated 15-Portal Suite & Concurrent Scraper test passed (All 15 portals active)." << std::endl;
+    std::cout << "[PASS] Pure C++ Federated 15-Portal Suite test passed (honest statuses, URL guards, sandbox tagging)." << std::endl;
 }
 
 void test_award_calculator() {

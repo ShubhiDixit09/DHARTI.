@@ -137,9 +137,10 @@ class LiveDataConnector {
         });
         if (res.ok) {
           const dbData = await res.json();
+          const dialectLabel = dbData.dialect ? dbData.dialect.toUpperCase() : "DATABASE";
           return {
             success: Boolean(dbData.success),
-            service: "PostgreSQL",
+            service: dialectLabel,
             latencyMs: dbData.latency_ms || 0,
             host: dbData.host,
             message: dbData.message || `Database check finished (${dbData.status || "UNKNOWN"})`

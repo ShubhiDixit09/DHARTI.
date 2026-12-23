@@ -573,7 +573,7 @@
             </div>
           </div>
           <div class="scraper-hub-actions">
-            <span class="badge-portals-online">✓ 15 / 15 PORTALS OPERATIONAL</span>
+            <span class="badge-portals-online">ADAPTER REGISTRY (HONEST STATUS)</span>
             <button id="btn-scrape-all-portals" class="btn-scrape-all">
               <span>⚡ Run Concurrent 15-Agency Scrape</span>
             </button>
@@ -1398,7 +1398,7 @@
           <div style="background: var(--primary-subtle); border: 1px solid var(--primary-border); padding: 16px; border-radius: var(--radius-md); display: flex; justify-content: space-between; align-items: center; margin-top: 18px;">
             <div>
               <h4 style="font-size: 0.98rem; font-weight: 700; color: var(--primary);">Automated Statutory Lifecycle Audit</h4>
-              <p style="font-size: 0.82rem; color: var(--text-secondary);">Executes all 6 steps sequentially with live UI state updates, demonstrating full compliance with MoRTH Land Acquisition statutory requirements.</p>
+              <p style="font-size: 0.82rem; color: var(--text-secondary);">Executes all 6 steps sequentially with live UI state updates, demonstrating full compliance with DoLR (MoRD) multi-sector statutory requirements.</p>
             </div>
             <button class="btn-action btn-primary" onclick="window.testRunner.runFullWalkthroughDemo()">
               Execute Full Statutory Lifecycle Audit
@@ -1834,10 +1834,10 @@
     <div class="gov-footer-bottom">
       <div>
         <span>Portal Content Managed by: Department of Land Resources (DoLR), Ministry of Rural Development, New Delhi</span> | 
-        <span>Hosting: Neon Cloud PostgreSQL &amp; Google Drive Immutable Vault</span>
+        <span>Database: PostgreSQL+PostGIS (Prod) / SQLite (Local Dev)</span>
       </div>
       <div>
-        <span>Last Reviewed & Updated: 08-Sep-2026</span> | 
+        <span>Last Reviewed & Updated: 23-Dec-2026</span> | 
         <span>Version: v0.10.2 Pure C++ Edition</span>
       </div>
     </div>
@@ -2930,7 +2930,7 @@
       <div id="cc-screen-hub" class="cc-screen cc-screen-active">
         <div class="cc-sheet-header">
           <div>
-            <div class="cc-hdr-eyebrow">🇮🇳 DIGITAL INDIA · MoRTH Land Acquisition</div>
+            <div class="cc-hdr-eyebrow">🇮🇳 DIGITAL INDIA · DoLR (MoRD) Multi-Sector Land Acquisition</div>
             <h2 class="cc-hdr-title">Citizen &amp; Landowner Self-Service Portal</h2>
           </div>
           <button class="cc-close-btn" onclick="window.closeCitizenCorner()">✕</button>
@@ -3137,5 +3137,6 @@
     };
     document.addEventListener("keydown", e => { if (e.key === "Escape") window.closeCitizenCorner(); });
   </script>
+  <script src="js/offline_field_sync.js"></script>
 </body>
 </html>

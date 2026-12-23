@@ -11,6 +11,7 @@ import sys
 import platform
 import subprocess
 import time
+import hashlib
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
@@ -540,7 +541,50 @@ class CxxEngineBridge:
         """
         start_time = time.perf_counter_ns()
         if not self.loaded or not hasattr(self.dll, "evaluate_parcel_contradictions_native"):
-            return {"cxx_native": False, "cases": []}
+            cases = []
+            if has_stay:
+                cases.append({
+                    "parcel_id": int(parcel_id),
+                    "type": "ActiveCourtStay",
+                    "severity": "Critical",
+                    "case_id": f"CONTRA-STAY-{int(parcel_id)}",
+                    "description": f"Active court injunction blocks physical possession on parcel P-{int(parcel_id)}.",
+                    "blocking_gate": "Possession",
+                    "assigned_owner": "LegalCell",
+                    "sla_hours": 48,
+                })
+            if str(ror_owner).strip().lower() != str(field_claimant).strip().lower():
+                cases.append({
+                    "parcel_id": int(parcel_id),
+                    "type": "TitleMismatch",
+                    "severity": "Critical",
+                    "case_id": f"CONTRA-TITLE-{int(parcel_id)}",
+                    "description": f"RoR owner '{ror_owner}' differs from field claimant '{field_claimant}'.",
+                    "blocking_gate": "Award",
+                    "assigned_owner": "CALA",
+                    "sla_hours": 72,
+                })
+            if float(ror_area) > 0:
+                diff_pct = abs(float(cadastral_area) - float(ror_area)) / float(ror_area) * 100.0
+                if diff_pct > float(tolerance):
+                    cases.append({
+                        "parcel_id": int(parcel_id),
+                        "type": "AreaDiscrepancy",
+                        "severity": "Warning" if diff_pct <= 10.0 else "Critical",
+                        "case_id": f"CONTRA-AREA-{int(parcel_id)}",
+                        "description": f"Area variance {diff_pct:.2f}% exceeds tolerance {float(tolerance):.2f}%.",
+                        "blocking_gate": "Survey",
+                        "assigned_owner": "SurveyUnit",
+                        "sla_hours": 72,
+                    })
+            return {
+                "cxx_native": False,
+                "return_code": 0,
+                "latency_microseconds": round((time.perf_counter_ns() - start_time) / 1000.0, 2),
+                "cases": cases,
+                "contradiction_count": len(cases),
+                "has_blocking_contradictions": len(cases) > 0,
+            }
 
         inp = CParcelInput(
             int(parcel_id),
@@ -659,6 +703,8 @@ class CxxEngineBridge:
         cur_run = 0.0
         active_ready = 0
         active_blocked = 0
+        merged_segments = []
+        cur_seg_start = None
         i = 0
         while i < len(events):
             x0 = events[i][0]
@@ -668,18 +714,31 @@ class CxxEngineBridge:
                 i += 1
             if i >= len(events):
                 break
-            span = events[i][0] - x0
+            x1 = events[i][0]
+            span = x1 - x0
             if span <= 1e-9:
                 continue
             if active_blocked > 0:
+                if cur_seg_start is not None:
+                    merged_segments.append({"start": round(cur_seg_start, 3), "end": round(x0, 3), "length": round(x0 - cur_seg_start, 3)})
+                    cur_seg_start = None
                 cur_run = 0.0
             elif active_ready > 0:
+                if cur_seg_start is None:
+                    cur_seg_start = x0
                 tot_ready += span
                 cur_run += span
                 if cur_run > max_run:
                     max_run = cur_run
             else:
+                if cur_seg_start is not None:
+                    merged_segments.append({"start": round(cur_seg_start, 3), "end": round(x0, 3), "length": round(x0 - cur_seg_start, 3)})
+                    cur_seg_start = None
                 cur_run = 0.0
+        if cur_seg_start is not None and events:
+            last_x = events[-1][0]
+            if last_x > cur_seg_start + 1e-9:
+                merged_segments.append({"start": round(cur_seg_start, 3), "end": round(last_x, 3), "length": round(last_x - cur_seg_start, 3)})
         pci = min(100.0, (max_run / total_length) * 100.0)
         return {
             "cxx_native": False,
@@ -687,7 +746,8 @@ class CxxEngineBridge:
             "max_continuous_frontage_km": round(max_run, 2),
             "total_ready_km": round(tot_ready, 2),
             "total_blocked_km": round(max(0.0, float(total_length) - tot_ready), 2),
-            "corridor_length_km": float(total_length)
+            "corridor_length_km": float(total_length),
+            "merged_segments": merged_segments,
         }
 
     def calculate_award(self, data):
@@ -909,6 +969,7 @@ class CxxEngineBridge:
         r = float(data.get("reached_landowners_cr", 380.0))
         stuck = float(data.get("stuck_litigation_cr", 40.0))
         valid = abs(a - (s + u)) < 0.001 and abs(s - (d + p)) < 0.001 and abs(d - (r + stuck)) < 0.001
+        digest = hashlib.sha256(f"{a}|{s}|{u}|{d}|{p}|{r}|{stuck}".encode("utf-8")).hexdigest()
         return {
             "cxx_native": False,
             "conservation_of_capital_valid": valid,
@@ -918,7 +979,7 @@ class CxxEngineBridge:
             "simulated_stay_vacated_delivery_cr": round(r + stuck, 2),
             "simulated_stay_vacated_percent": round((r + stuck) / a * 100.0, 2) if a > 0 else 0.0,
             "unlocked_capital_gain_cr": round(stuck, 2),
-            "audit_hash": "c38e91024b7a1f55b14d87e2f5a93c604b8e21a97d8f45a167098e9184b2c12a",
+            "audit_hash": digest,
             "audit_passed": valid
         }
 
@@ -960,21 +1021,67 @@ class CxxEngineBridge:
         }
 
     def _audit_legal_compliance_fallback(self, data):
-        days = int(data.get("days_since_notification", 0))
-        rem = 60 - days
+        ttype = int(data.get("template_type", 1))
+        days_notif = int(data.get("days_since_notification", 0))
+        days_award = int(data.get("days_since_award", 0))
+        sol_pct = float(data.get("awarded_solatium_percent", 100.0))
+        int_pct = float(data.get("awarded_interest_percent", 12.0))
+        is_mc = bool(data.get("is_multi_crop_irrigated", False))
+        comp_dep = bool(data.get("compensation_fully_deposited", True))
+        score = 100.0
+        if ttype == 1:
+            rem = 60 - days_notif
+            lim_ok = rem >= 0
+            citation = "RFCTLARR Act, 2013: Section 15(1) & (2) [Drafting aid - review with DLSA/counsel]"
+        elif ttype == 2:
+            rem = 42 - days_award
+            lim_ok = rem >= 0
+            citation = "RFCTLARR Act, 2013: Section 64 r/w Sections 26, 29 & 30 [Drafting aid - review with DLSA/counsel]"
+        elif ttype == 3:
+            rem = 999
+            lim_ok = True
+            citation = "Constitution of India: Articles 226 & 300A [Drafting aid - review with advocate]"
+        elif ttype == 5:
+            rem = 21 - days_notif
+            lim_ok = rem >= 0
+            citation = "National Highways Act, 1956: Section 3C(1) (21-day window) [Drafting aid - review with DLSA/counsel]"
+        elif ttype == 6:
+            rem = 1095 - days_award
+            lim_ok = rem >= 0
+            citation = "National Highways Act, 1956: Section 3G(5) r/w Arbitration & Conciliation Act, 1996"
+        elif ttype == 7:
+            rem = 999
+            lim_ok = True
+            citation = "National Highways Act, 1956: Section 3H(3) & (4) [Drafting aid - review with DLSA/counsel]"
+        else:
+            rem = 999
+            lim_ok = True
+            citation = "RFCTLARR Act, 2013: Section 76 & Section 77(2) [Drafting aid - review with DLSA/counsel]"
+        if not lim_ok:
+            score -= 35.0
+        sol_ok = sol_pct >= 99.99
+        if not sol_ok:
+            score -= 25.0
+        int_ok = int_pct >= 11.99
+        if not int_ok:
+            score -= 15.0
+        sec10 = is_mc and ttype not in (5, 6, 7)
+        digest = hashlib.sha256(
+            f"{ttype}|{days_notif}|{days_award}|{sol_pct:.2f}|{int_pct:.2f}|{int(lim_ok)}|{score:.1f}".encode("utf-8")
+        ).hexdigest()
         return {
             "cxx_native": False,
-            "limitation_compliant": rem >= 0,
+            "limitation_compliant": lim_ok,
             "limitation_days_remaining": rem,
-            "solatium_compliant": True,
-            "solatium_deficit_percent": 0.0,
-            "interest_compliant": True,
-            "interest_deficit_percent": 0.0,
-            "sec10_multi_crop_bar_active": bool(data.get("is_multi_crop_irrigated", False)),
-            "sec38_possession_embargo_active": not bool(data.get("compensation_fully_deposited", True)),
-            "statutory_compliance_score": 100.0 if rem >= 0 else 65.0,
-            "primary_citation": "RFCTLARR Act, 2013 Section 15(1) & (2)",
-            "audit_digest": "4b8e21a97d8f45a167098e9184b2c12a76201e5df98b04a3721e89f02c4618a2"
+            "solatium_compliant": sol_ok,
+            "solatium_deficit_percent": round(max(0.0, 100.0 - sol_pct), 2),
+            "interest_compliant": int_ok,
+            "interest_deficit_percent": round(max(0.0, 12.0 - int_pct), 2),
+            "sec10_multi_crop_bar_active": sec10,
+            "sec38_possession_embargo_active": not comp_dep,
+            "statutory_compliance_score": round(max(0.0, score), 1),
+            "primary_citation": citation,
+            "audit_digest": digest,
         }
 
     def evaluate_kisan_holding(self, data):
@@ -1040,8 +1147,13 @@ class CxxEngineBridge:
         if frag: score += 20
         score = min(100, score)
 
+        t0 = time.perf_counter_ns()
+        digest = hashlib.sha256(
+            f"{data.get('survey_no', '')}|{data.get('ulpin', '')}|{total}|{acq}|{sanc}|{disb}|{int(stay)}".encode("utf-8")
+        ).hexdigest()
         return {
             "cxx_native": False,
+            "latency_microseconds": round((time.perf_counter_ns() - t0) / 1000.0, 2),
             "residual_area_sqm": round(res_sqm, 2),
             "residual_area_ha": round(res_ha, 4),
             "acquired_area_ha": round(acq_ha, 4),
@@ -1054,7 +1166,7 @@ class CxxEngineBridge:
             "is_fully_settled": settled,
             "grievance_urgency_score": score,
             "stage_text": "Court Injunction Active (Section 3H Reference Court Escrow)" if stay else ("Possession Completed (100% PFMS Compensation Disbursed)" if settled else "Award Published (Treasury DBT Disbursement In Progress)"),
-            "audit_digest": "4b8e21a97d8f45a167098e9184b2c12a76201e5df98b04a3721e89f02c4618a2"
+            "audit_digest": digest
         }
 
     def evaluate_corridor_risk(self, data):
@@ -1110,6 +1222,9 @@ class CxxEngineBridge:
         comp = (frag_score * 0.35) + (lit_score * 0.25) + (fin_score * 0.20) + (soc_score * 0.10) + (cad_score * 0.10)
         tier = "CRITICAL" if comp >= 65.0 else ("HIGH" if comp >= 45.0 else ("MODERATE" if comp >= 25.0 else "LOW"))
 
+        digest = hashlib.sha256(
+            f"{total_len}|{max_front}|{tot_parcels}|{stays}|{sanc}|{disb}|{vuln}|{var_p}|{comp:.2f}".encode("utf-8")
+        ).hexdigest()
         return {
             "cxx_native": False,
             "fragmentation_risk_score": round(frag_score, 1),
@@ -1121,7 +1236,7 @@ class CxxEngineBridge:
             "risk_tier": tier,
             "primary_risk_factor": "Corridor Chainage Fragmentation Bottleneck",
             "recommended_intervention": "Prioritize acquisition in intermediate gap parcels to merge contiguous construction frontages.",
-            "audit_digest": "4b8e21a97d8f45a167098e9184b2c12a76201e5df98b04a3721e89f02c4618a2"
+            "audit_digest": digest
         }
 
 # Global singleton

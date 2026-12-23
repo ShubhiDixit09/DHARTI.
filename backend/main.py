@@ -98,6 +98,7 @@ async def lifespan(_app: FastAPI):
         db = SessionLocal()
         try:
             seed_database(db)
+            scan_statutory_alerts(db)
         finally:
             db.close()
     yield
@@ -188,8 +189,10 @@ class ProposalSubmitRequest(BaseModel):
     requiring_body: str
     sponsoring_ministry: str
     corridor_code: str = ""
+    highway_no: Optional[str] = None
     state: str
-    district: str
+    district: Optional[str] = None
+    districts: Optional[str] = None
     alignment_length_km: float = Field(gt=0)
     target_area_ha: float = Field(gt=0)
     budget_cr: float = Field(gt=0)
@@ -286,6 +289,28 @@ def _serialize_project(db: Session, p: Project) -> Dict[str, Any]:
 
 def _serialize_proposal(prop: Proposal) -> Dict[str, Any]:
     stages = get_stages(prop.statutory_act)
+    # Build 5-gate compatibility summary matching proposal_gateway.js
+    gate_titles = {
+        1: "Requisition Scrutiny & Parivesh Eco-Check",
+        2: "SIA & Preliminary Notification",
+        3: "Objections, JMS & Cadastral Concordance",
+        4: "Declaration, Award & R&R",
+        5: "Compensation Deposit & Field Possession",
+    }
+    gates: Dict[str, Dict[str, Any]] = {}
+    for g_num in range(1, 6):
+        if prop.status == "CLOSED" or g_num < prop.current_gate:
+            g_status = "APPROVED"
+        elif g_num == prop.current_gate:
+            g_status = "REJECTED" if prop.status == "REJECTED" else "IN_PROGRESS"
+        else:
+            g_status = "PENDING"
+        gates[f"gate_{g_num}"] = {
+            "name": gate_titles[g_num],
+            "status": g_status,
+            "officer": "Assigned Jurisdiction Officer",
+            "timestamp": prop.updated_at.date().isoformat() if (g_status != "PENDING" and prop.updated_at) else None,
+        }
     return {
         "docket_id": prop.docket_id,
         "project_id": prop.project_id,
@@ -298,6 +323,7 @@ def _serialize_proposal(prop: Proposal) -> Dict[str, Any]:
         "corridor_code": prop.corridor_code,
         "state": prop.state,
         "district": prop.district,
+        "districts": prop.district,
         "alignment_length_km": prop.alignment_length_km,
         "target_area_ha": prop.target_area_ha,
         "budget_cr": prop.budget_cr,
@@ -305,6 +331,7 @@ def _serialize_proposal(prop: Proposal) -> Dict[str, Any]:
         "current_stage": prop.current_stage,
         "current_gate": prop.current_gate,
         "status": prop.status,
+        "gates": gates,
         "stage_deadline_at": prop.stage_deadline_at.isoformat() if prop.stage_deadline_at else None,
         "sha256": prop.docket_sha256,
         "is_synthetic": prop.is_synthetic,
@@ -663,6 +690,10 @@ def submit_proposal(
     first_stage = stages[0]
     docket_id = generate_docket_id(payload.sector)
     now = datetime.now(timezone.utc)
+    resolved_district = (payload.district or payload.districts or "").strip()
+    if not resolved_district:
+        raise HTTPException(status_code=422, detail="district is required.")
+    resolved_corridor = (payload.corridor_code or payload.highway_no or "").strip()
     prop = Proposal(
         docket_id=docket_id,
         project_id=payload.project_id,
@@ -671,9 +702,9 @@ def submit_proposal(
         statutory_act=act,
         requiring_body=payload.requiring_body.strip(),
         sponsoring_ministry=payload.sponsoring_ministry.strip(),
-        corridor_code=payload.corridor_code.strip(),
+        corridor_code=resolved_corridor,
         state=payload.state.strip(),
-        district=payload.district.strip(),
+        district=resolved_district,
         alignment_length_km=payload.alignment_length_km,
         target_area_ha=payload.target_area_ha,
         budget_cr=payload.budget_cr,
@@ -1280,12 +1311,18 @@ def connector_test_service(payload: ConnectorServiceTestRequest):
 @app.api_route("/api/scraper/scrape-all", methods=["GET", "POST"])
 def scraper_scrape_all():
     adapters = list_adapters()
-    results = [probe_external_url(a["adapter_id"], a["official_domain"]) | {"mode": a["mode"], "display_name": a["name"]} for a in adapters]
+    results = [
+        probe_external_url(a["adapter_id"], a["official_domain"])
+        | {"portal_id": a["adapter_id"], "mode": a["mode"], "display_name": a["name"]}
+        for a in adapters
+    ]
     online_count = sum(1 for r in results if r["success"])
+    avg_lat = round(sum(r.get("latency_ms", 0.0) for r in results) / len(results), 2) if results else 0.0
     return {
         "success": online_count > 0,
         "count": len(results),
         "online_count": online_count,
+        "average_latency_ms": avg_lat,
         "notice": "Probes report real TLS-verified connectivity only. Unreachable hosts are never reported ONLINE.",
         "portals": results,
     }

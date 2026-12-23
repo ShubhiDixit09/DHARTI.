@@ -158,14 +158,34 @@ def test_award_sec30_3_interest_land_only(client: TestClient):
 
 
 def test_dual_act_legal_compliance_and_disclaimer(client: TestClient):
-    # NH Act Section 3C (21-day limit)
+    # NH Act Section 3C (21-day limit) must FAIL at day 25 even in Python fallback
     r_nh = client.post(
         "/api/legal/compliance",
         json={"template_type": 5, "days_since_notification": 25},
     )
-    # Note: cxx_engine forwards fields cleanly; verify disclaimer is always present
     assert r_nh.status_code == 200
-    assert "DLSA" in r_nh.json()["disclaimer"]
+    body = r_nh.json()
+    assert body["limitation_compliant"] is False
+    assert body["limitation_days_remaining"] == -4
+    assert "National Highways Act" in body["primary_citation"]
+    assert "DLSA" in body["disclaimer"]
+
+    # Contradictions endpoint must detect stay + title mismatch + area discrepancy
+    r_c = client.post(
+        "/api/contradictions/evaluate",
+        json={"parcel_id": 118, "ror_area_sqm": 4500, "cadastral_area_sqm": 4750, "ror_owner": "A", "field_claimant": "B", "has_active_stay": True},
+    )
+    assert r_c.status_code == 200
+    assert r_c.json()["contradiction_count"] == 3
+
+    # Distinct Kisan inputs must produce distinct SHA-256 digests
+    k1 = client.post("/api/kisan/evaluate", json={"survey_no": "118/2A", "total_area_sqm": 17250, "acquired_area_sqm": 5000}).json()
+    k2 = client.post("/api/kisan/evaluate", json={"survey_no": "101/1", "total_area_sqm": 20000, "acquired_area_sqm": 8000}).json()
+    assert len(k1["audit_digest"]) == 64 and k1["audit_digest"] != k2["audit_digest"]
+
+    # Serialized proposals include 5-gate status map matching proposal_gateway.js
+    props = client.get("/api/proposals").json()["proposals"]
+    assert len(props) > 0 and "gate_1" in props[0]["gates"] and "gate_5" in props[0]["gates"]
 
 
 def test_workflow_state_machine_no_skip_and_jurisdiction(client: TestClient):

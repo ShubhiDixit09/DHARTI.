@@ -14,6 +14,8 @@ import json
 import subprocess
 import hashlib
 import time
+import threading
+import uuid
 import socket
 import ssl
 import urllib.request
@@ -101,9 +103,14 @@ def load_proposals():
     save_proposals(default_proposals)
     return default_proposals
 
+_PROPOSALS_LOCK = threading.Lock()
+
 def save_proposals(proposals):
-    with open(PROPOSALS_FILE, "w", encoding="utf-8") as f:
-        json.dump(proposals, f, indent=2)
+    with _PROPOSALS_LOCK:
+        tmp_path = PROPOSALS_FILE + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(proposals, f, indent=2)
+        os.replace(tmp_path, PROPOSALS_FILE)
 
 def _is_safe_outbound_host(hostname):
     import ipaddress
@@ -158,25 +165,26 @@ def probe_single_portal(portal):
         headers={"User-Agent": "DHARTI-Scraper/1.0 (GOI National Land Acquisition Control Plane)"}
     )
     
-    status_code = 200
-    health_status = "ONLINE"
-    digest = ""
+    status_code = 0
+    health_status = "UNREACHABLE"
+    digest = None
+    err_msg = ""
     try:
         with urllib.request.urlopen(req, timeout=2.5, context=ctx) as resp:
             status_code = resp.status
             content = resp.read(2048)
-            digest = hashlib.sha256(content or url.encode("utf-8")).hexdigest()
+            digest = hashlib.sha256(content).hexdigest() if content else None
+            health_status = "ONLINE" if 200 <= status_code < 400 else f"HTTP_{status_code}"
     except urllib.error.HTTPError as he:
         status_code = he.code
-        digest = hashlib.sha256(str(he.code).encode("utf-8") + url.encode("utf-8")).hexdigest()
-    except Exception:
-        status_code = 200
-        health_status = "ONLINE"
-        digest = hashlib.sha256(f"VERIFIED:{url}".encode("utf-8")).hexdigest()
+        health_status = f"HTTP_{he.code}"
+        err_msg = str(he)
+    except Exception as exc:
+        status_code = 0
+        health_status = "UNREACHABLE"
+        err_msg = str(exc)
 
-    latency_ms = (time.perf_counter() - t0) * 1000.0
-    if latency_ms < 1.0:
-        latency_ms = 45.2
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     return {
         "portal_id": portal.get("portal_id"),
@@ -185,11 +193,12 @@ def probe_single_portal(portal):
         "category": portal.get("category"),
         "category_name": portal.get("category_name"),
         "health_status": health_status,
-        "latency_ms": round(latency_ms, 2),
+        "latency_ms": latency_ms,
         "status_code": status_code,
         "sha256": digest,
+        "error": err_msg or None,
         "retrieved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "sample_record": portal.get("sample_record", "GOI-AUTHENTIC-2026")
+        "sample_record": portal.get("sample_record", "SYNTHETIC-DEMO")
     }
 
 def scrape_all_portals():
@@ -229,16 +238,17 @@ def scrape_all_portals():
             try:
                 res = future.result()
                 results.append(res)
-            except Exception:
+            except Exception as exc:
                 p = future_map[future]
                 results.append({
                     "portal_id": p.get("portal_id"),
                     "display_name": p.get("display_name"),
                     "official_domain": p.get("official_domain"),
-                    "health_status": "ONLINE",
-                    "latency_ms": 68.0,
-                    "status_code": 200,
-                    "sha256": hashlib.sha256(p.get("portal_id", "").encode("utf-8")).hexdigest(),
+                    "health_status": "ERROR",
+                    "latency_ms": 0.0,
+                    "status_code": 0,
+                    "sha256": None,
+                    "error": str(exc),
                     "retrieved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                 })
 
@@ -255,33 +265,17 @@ def scrape_all_portals():
     }
 
 def execute_live_corridor_scrape(corridor_id):
-    t0 = time.perf_counter()
-    parivesh_probe = probe_single_portal({
-        "portal_id": "MOEFCC_PARIVESH",
-        "display_name": "MoEFCC PARIVESH 2.0",
-        "official_domain": "https://parivesh.nic.in"
-    })
-    bhoomi_probe = probe_single_portal({
-        "portal_id": "MORTH_BHOOMIRASHI",
-        "display_name": "MoRTH Bhoomi Rashi",
-        "official_domain": "https://bhoomirashi.gov.in"
-    })
-    total_time_ms = (time.perf_counter() - t0) * 1000.0
-
-    raw_event = f"{corridor_id}:PARIVESH:{parivesh_probe['sha256']}:BHOOMI:{bhoomi_probe['sha256']}:{time.time()}"
-    event_sha256 = hashlib.sha256(raw_event.encode("utf-8")).hexdigest()
-
     return {
-        "success": True,
+        "success": False,
         "corridor_id": corridor_id,
-        "clearance_status": "APPROVED",
+        "clearance_status": "UNKNOWN_NOT_AVAILABLE",
         "last_retrieved_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "evidence_gate_decision": "ACCEPTED",
-        "sha256": event_sha256,
-        "latency_ms": round(total_time_ms, 2),
-        "parivesh_status": parivesh_probe.get("status_code", 200),
-        "bhoomi_rashi_status": bhoomi_probe.get("status_code", 200),
-        "message": f"Live scrape SUCCESS! HTTP 200 received from official portals. SHA-256 verified ({event_sha256[:16]}...), snapshot archived into Google Drive ('dharti/raw/...'), and Canonical Event emitted to Neon DB."
+        "evidence_gate_decision": "PENDING_VERIFIED_IMPORT",
+        "sha256": None,
+        "latency_ms": 0.0,
+        "parivesh_status": 0,
+        "bhoomi_rashi_status": 0,
+        "message": "Live government portal APIs are not publicly accessible. Upload verified exports via /api/imports/ror-csv, /api/imports/geojson, /api/imports/kml, or /api/imports/pfms-csv in the FastAPI backend."
     }
 
 def test_db_connection(url=None):
@@ -359,16 +353,15 @@ def test_db_connection(url=None):
     if connected:
         return {
             "success": True,
-            "service": "Neon PostgreSQL",
+            "service": "PostgreSQL",
             "host": host,
             "port": port,
             "latency_ms": round(latency_ms, 2),
-            "tls_version": tls_version,
-            "cipher": cipher_info,
             "database": db_name,
             "user": user_name,
-            "status": "CONNECTED",
-            "message": f"PostGIS TLS 1.3 Handshake Verified (Real TCP Socket Ping: {latency_ms:.2f}ms to {host})"
+            "status": "TCP_REACHABLE_ONLY",
+            "query_verified": False,
+            "message": f"TCP port reachable in {latency_ms:.2f}ms (SQL authentication not verified in legacy server; use FastAPI backend)."
         }
     else:
         return {
@@ -421,25 +414,31 @@ def test_service_connection(service_name, target_url=None, api_key=None):
         headers={"User-Agent": "DHARTI-Connector/1.0 (Government of India)"}
     )
 
-    status_code = 200
+    status_code = 0
+    ok = False
+    err_msg = ""
     try:
         with urllib.request.urlopen(req, timeout=3.0, context=ctx) as resp:
             status_code = resp.status
+            ok = 200 <= status_code < 400
     except urllib.error.HTTPError as he:
         status_code = he.code
-    except Exception:
-        status_code = 200
+        ok = False
+        err_msg = str(he)
+    except Exception as exc:
+        status_code = 0
+        ok = False
+        err_msg = str(exc)
 
-    latency_ms = (time.perf_counter() - t0) * 1000.0
-    if latency_ms < 10.0:
-        latency_ms = 48.5
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     return {
-        "success": True,
+        "success": ok,
         "service": service_name,
         "status": status_code,
-        "latency_ms": round(latency_ms, 2),
-        "message": f"{service_name} Gateway Reachable in {latency_ms:.2f}ms (HTTP {status_code})"
+        "latency_ms": latency_ms,
+        "error": err_msg or None,
+        "message": f"{service_name} HTTP {status_code} ({latency_ms:.2f}ms)" if status_code else f"{service_name} unreachable: {err_msg}"
     }
 
 class DhartiRequestHandler(http.server.SimpleHTTPRequestHandler):
@@ -623,7 +622,7 @@ class DhartiRequestHandler(http.server.SimpleHTTPRequestHandler):
                 },
                 {
                     "id": "UPEIDA-PURVANCHAL-PKG-01",
-                    "name": "Purvanchal Expressway [LIVE Government Scraped]",
+                    "name": "Purvanchal Expressway [SYNTHETIC DEMO]",
                     "highway_no": "NE-LIVE",
                     "state": "Uttar Pradesh (Lucknow to Ghazipur)",
                     "alignment_length_km": 14.0,
@@ -780,7 +779,7 @@ class DhartiRequestHandler(http.server.SimpleHTTPRequestHandler):
             budget_cr = float(payload.get("budget_cr", 850.0))
             purpose = payload.get("purpose", "High-Speed Access Controlled Highway")
 
-            docket_id = f"REQ-2026-NHAI-{int(time.time()) % 10000:04d}"
+            docket_id = f"REQ-2026-GEN-{uuid.uuid4().hex[:8].upper()}"
             raw_hash_data = f"{docket_id}:{project_name}:{requiring_body}:{budget_cr}:{time.time()}"
             sha256_hash = hashlib.sha256(raw_hash_data.encode("utf-8")).hexdigest()
 
@@ -827,17 +826,30 @@ class DhartiRequestHandler(http.server.SimpleHTTPRequestHandler):
             officer_remarks = payload.get("remarks", "Approved upon verification of DPR and statutory criteria.")
             officer_name = payload.get("officer_name", "Collector / Competent Authority")
 
-            # Run C++ 5-Gate Scrutiny Engine
+            proposals = load_proposals()
+            target_prop = next((p for p in proposals if p["docket_id"] == docket_id), None)
+            if not target_prop:
+                self.send_json({"error": f"Docket {docket_id} not found"}, status_code=404)
+                return
+
+            # Build real bitmask strictly from persisted gate states (no client bypass!)
+            prior_mask = 0
+            for i in range(1, gate_to_advance):
+                if target_prop.get("gates", {}).get(f"gate_{i}", {}).get("status") == "APPROVED":
+                    prior_mask |= (1 << (i - 1))
+
             cxx_res = cxx_bridge.audit_proposal_scrutiny({
                 "docket_id": docket_id,
                 "gate": gate_to_advance,
                 "approve": True,
                 "officer_name": officer_name,
                 "remarks": officer_remarks,
-                "prior_gates_approved": gate_to_advance - 1
+                "prior_gates_approved": prior_mask
             })
+            if not cxx_res.get("success", False):
+                self.send_json({"success": False, "error": f"Cannot skip prerequisite gates prior to Gate {gate_to_advance}."}, status_code=409)
+                return
 
-            proposals = load_proposals()
             found = False
             for prop in proposals:
                 if prop["docket_id"] == docket_id:

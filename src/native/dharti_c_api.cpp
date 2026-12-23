@@ -411,4 +411,8 @@ DHARTI_EXPORT int evaluate_corridor_risk_native(
     return 0;
 }
 
+DHARTI_EXPORT int dharti_core_abi_version(void) {
+    return 2;
+}
+
 } // extern "C"

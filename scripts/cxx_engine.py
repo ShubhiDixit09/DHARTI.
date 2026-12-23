@@ -300,9 +300,19 @@ class CxxEngineBridge:
 
         if DLL_PATH and os.path.exists(DLL_PATH):
             try:
-                self.dll = ctypes.CDLL(DLL_PATH)
-                self._bind_symbols()
-                self.loaded = True
+                lib = ctypes.CDLL(DLL_PATH)
+                # Guard against stale pre-v2 binaries with old PCI/gate/award bugs.
+                abi_ver = 0
+                if hasattr(lib, "dharti_core_abi_version"):
+                    lib.dharti_core_abi_version.argtypes = []
+                    lib.dharti_core_abi_version.restype = ctypes.c_int
+                    abi_ver = int(lib.dharti_core_abi_version())
+                if abi_ver >= 2:
+                    self.dll = lib
+                    self._bind_symbols()
+                    self.loaded = True
+                else:
+                    self.load_error = f"Stale native library ABI v{abi_ver} (< 2); using verified v2 Python engine."
             except Exception as e:
                 self.load_error = str(e)
 
@@ -450,7 +460,35 @@ class CxxEngineBridge:
         """
         start_time = time.perf_counter_ns()
         if not self.loaded or not hasattr(self.dll, "simulate_unlock_native"):
-            return {"cxx_native": False, "candidates": []}
+            # Exact sweep-line fallback matching v2 C++ engine
+            base = self.compute_pci(total_length_km, intervals_list)["max_continuous_frontage_km"]
+            blocked_ids = set()
+            norm = []
+            for i, item in enumerate(intervals_list):
+                if isinstance(item, dict):
+                    pid = int(item.get("parcel_id", i + 1))
+                    s = float(item.get("chainage_start_km", item.get("start", 0.0)))
+                    e = float(item.get("chainage_end_km", item.get("end", 0.0)))
+                    st = str(item.get("state", item.get("status", "")))
+                    r = 1 if (st == "ConstructionReady" or item.get("is_ready") == 1 or item.get("ready") is True) else 0
+                else:
+                    pid, s, e, r = int(item[0]), float(item[1]), float(item[2]), int(item[3])
+                norm.append((pid, s, e, r))
+                if not r:
+                    blocked_ids.add(pid)
+            cands = []
+            for pid in blocked_ids:
+                sim_items = [(p, s, e, 1 if (r or p == pid) else 0) for p, s, e, r in norm]
+                sim_max = self._compute_pci_fallback(total_length_km, sim_items)["max_continuous_frontage_km"]
+                cands.append({
+                    "parcel_id": f"P-{pid}",
+                    "parcel_num": pid,
+                    "current_max_run_km": round(base, 2),
+                    "simulated_max_run_km": round(sim_max, 2),
+                    "unlock_gain_km": round(sim_max - base, 2),
+                })
+            cands.sort(key=lambda c: (-c["unlock_gain_km"], c["parcel_num"]))
+            return {"cxx_native": False, "candidates": cands[:max_candidates], "count": len(cands[:max_candidates])}
 
         n = len(intervals_list)
         c_intervals = (ChainageInterval * n)()

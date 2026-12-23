@@ -284,6 +284,12 @@ DHARTI_EXPORT int evaluate_corridor_risk_native(
     CCorridorRiskResult* out_result
 );
 
+/**
+ * Returns the compiled DHARTI native ABI version (2 = sweep-line PCI, SHA-256 chain,
+ * Sec 30(3) land-only interest, strict gate bitmask, dual-act legal compliance).
+ */
+DHARTI_EXPORT int dharti_core_abi_version(void);
+
 #ifdef __cplusplus
 }
 #endif

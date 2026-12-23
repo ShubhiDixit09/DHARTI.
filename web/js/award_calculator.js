@@ -273,7 +273,7 @@ class AwardCalculatorManager {
       interestMonths: this.currentParcel.interestMonths
     };
 
-    fetch("/api/award/calculate", {
+    fetch((window.DHARTI_API_URL || "") + "/api/award/calculate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)

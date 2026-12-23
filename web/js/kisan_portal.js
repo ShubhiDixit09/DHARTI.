@@ -366,7 +366,7 @@ class KisanPortalManager {
 
   async evaluateWithCxxEngine(data) {
     try {
-      const resp = await fetch("/api/kisan/evaluate", {
+      const resp = await fetch((window.DHARTI_API_URL || "") + "/api/kisan/evaluate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

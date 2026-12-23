@@ -1,7 +1,7 @@
 <resources>
     <string name="app_name">DHARTI</string>
-    <string name="full_app_name">DHARTI - National Land Acquisition Control Plane</string>
-    <string name="ministry_name">Ministry of Road Transport and Highways</string>
-    <string name="agency_name">National Highways Authority of India</string>
-    <string name="pm_gatishakti">PM GatiShakti Evidentiary Vault</string>
+    <string name="full_app_name">DHARTI - National Land Acquisition &amp; Management System</string>
+    <string name="ministry_name">Ministry of Rural Development (DoLR)</string>
+    <string name="agency_name">Department of Land Resources (Multi-Sector)</string>
+    <string name="pm_gatishakti">PM GatiShakti Aligned Land Control Plane</string>
 </resources>

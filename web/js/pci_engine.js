@@ -109,7 +109,7 @@ class PCIEngine {
 
   static async computePCINative(parcels, corridorLengthKm) {
     try {
-      const resp = await fetch("/api/pci/calculate", {
+      const resp = await fetch((window.DHARTI_API_URL || "") + "/api/pci/calculate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ corridor_length_km: corridorLengthKm, parcels })

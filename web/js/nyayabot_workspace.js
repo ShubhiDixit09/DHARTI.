@@ -1,6 +1,7 @@
 /**
- * DHARTI - NyayaBot AI Legal Document & Petition Drafting Workspace
- * Authoritative ReAct-Powered Statutory Legal Assistant for Land Acquisition
+ * DHARTI - NyayaBot Template-Assisted Legal Drafting Aid Workspace
+ * NOTE: Generates structured drafting aids (not formal legal advice). All drafts
+ * should be reviewed by the District Legal Services Authority (DLSA) or qualified counsel.
  * 
  * Capabilities:
  * 1. ReAct-style Agent workflow (Thought -> Action -> Observation -> Pleading Synthesis)

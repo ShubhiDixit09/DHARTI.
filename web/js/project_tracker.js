@@ -334,7 +334,7 @@ class ProjectTracker {
 
     const t0 = performance.now();
     try {
-      const res = await fetch("/api/scraper/scrape-all");
+      const res = await fetch((window.DHARTI_API_URL || "") + "/api/scraper/scrape-all");
       if (res.ok) {
         const data = await res.json();
         const duration = Math.round(performance.now() - t0);
@@ -380,7 +380,7 @@ class ProjectTracker {
     this.showTrackerAlert(`Connecting to ${portal.display_name} (${portal.official_domain})...`, "info");
     
     try {
-      const res = await fetch(`/api/scraper/single?portal_id=${encodeURIComponent(portalId)}`);
+      const res = await fetch(`${window.DHARTI_API_URL || ""}/api/scraper/single?portal_id=${encodeURIComponent(portalId)}`);
       if (res.ok) {
         const live = await res.json();
         if (live && live.portal) {
@@ -626,7 +626,7 @@ class ProjectTracker {
 
     const corridorId = (this.currentProject && this.currentProject.project_id) || "NHAI-NE7-PKG-04";
     try {
-      const res = await fetch(`/api/scraper/live-scrape?corridor_id=${encodeURIComponent(corridorId)}`);
+      const res = await fetch(`${window.DHARTI_API_URL || ""}/api/scraper/live-scrape?corridor_id=${encodeURIComponent(corridorId)}`);
       if (res.ok) {
         const liveData = await res.json();
         btn.disabled = false;
@@ -815,7 +815,7 @@ class ProjectTracker {
 
   async evaluateCorridorRiskWithCxx(p) {
     try {
-      const resp = await fetch("/api/corridor/risk", {
+      const resp = await fetch((window.DHARTI_API_URL || "") + "/api/corridor/risk", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

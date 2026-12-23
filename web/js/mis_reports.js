@@ -208,7 +208,7 @@ class MISReports {
 
   static async fetchCxxAggregate(parcels) {
     try {
-      const resp = await fetch("/api/mis/aggregate", {
+      const resp = await fetch((window.DHARTI_API_URL || "") + "/api/mis/aggregate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ parcels })

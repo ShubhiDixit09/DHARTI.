@@ -594,35 +594,61 @@ class CxxEngineBridge:
         return {"cxx_native": False, "error": "CLI binary not available"}
 
     def _compute_pci_fallback(self, total_length, intervals_list):
-        ready = []
+        if total_length <= 0:
+            return {"cxx_native": False, "pci_percent": 0.0, "max_continuous_frontage_km": 0.0, "total_ready_km": 0.0, "total_blocked_km": 0.0, "corridor_length_km": float(total_length)}
+        events = []
         for p in intervals_list:
             if isinstance(p, dict):
+                s = max(0.0, float(p.get("chainage_start_km", p.get("start", 0))))
+                e = min(float(total_length), float(p.get("chainage_end_km", p.get("end", 0))))
                 st = str(p.get("state", p.get("status", "")))
-                if st == "ConstructionReady" or p.get("is_ready") == 1 or p.get("ready") is True:
-                    ready.append((float(p.get("chainage_start_km", p.get("start", 0))),
-                                  float(p.get("chainage_end_km", p.get("end", 0)))))
+                is_ready = (st == "ConstructionReady" or p.get("is_ready") == 1 or p.get("ready") is True)
             else:
-                if p[3]:
-                    ready.append((float(p[1]), float(p[2])))
-        ready.sort(key=lambda x: (x[0], -x[1]))
-        merged = []
-        if ready:
-            cur_s, cur_e = ready[0]
-            for s, e in ready[1:]:
-                if s <= cur_e + 0.0001:
-                    cur_e = max(cur_e, e)
-                else:
-                    merged.append((cur_s, cur_e, cur_e - cur_s))
-                    cur_s, cur_e = s, e
-            merged.append((cur_s, cur_e, cur_e - cur_s))
-        max_run = max([m[2] for m in merged], default=0.0)
-        tot_ready = sum([m[2] for m in merged])
-        pci = min(100.0, (max_run / total_length) * 100.0) if total_length > 0 else 0.0
+                s = max(0.0, float(p[1]))
+                e = min(float(total_length), float(p[2]))
+                is_ready = bool(p[3])
+            if e <= s + 1e-9:
+                continue
+            if is_ready:
+                events.append((s, 1, 0))
+                events.append((e, -1, 0))
+            else:
+                events.append((s, 0, 1))
+                events.append((e, 0, -1))
+        events.sort(key=lambda x: x[0])
+        tot_ready = 0.0
+        max_run = 0.0
+        cur_run = 0.0
+        active_ready = 0
+        active_blocked = 0
+        i = 0
+        while i < len(events):
+            x0 = events[i][0]
+            while i < len(events) and abs(events[i][0] - x0) <= 1e-9:
+                active_ready += events[i][1]
+                active_blocked += events[i][2]
+                i += 1
+            if i >= len(events):
+                break
+            span = events[i][0] - x0
+            if span <= 1e-9:
+                continue
+            if active_blocked > 0:
+                cur_run = 0.0
+            elif active_ready > 0:
+                tot_ready += span
+                cur_run += span
+                if cur_run > max_run:
+                    max_run = cur_run
+            else:
+                cur_run = 0.0
+        pci = min(100.0, (max_run / total_length) * 100.0)
         return {
             "cxx_native": False,
             "pci_percent": round(pci, 2),
             "max_continuous_frontage_km": round(max_run, 2),
             "total_ready_km": round(tot_ready, 2),
+            "total_blocked_km": round(max(0.0, float(total_length) - tot_ready), 2),
             "corridor_length_km": float(total_length)
         }
 
@@ -721,8 +747,9 @@ class CxxEngineBridge:
         assets = m_val + t_val + b_val + s_val
         sub = mult + assets
         sol = sub * 1.0
-        months = float(data.get("interestMonths", 14))
-        interest = sub * 0.12 * (months / 12.0)
+        months = float(data.get("interestMonths", data.get("interest_months", 14)))
+        # Section 30(3): 12% p.a. applies strictly to multiplied market value of land
+        interest = mult * 0.12 * (months / 12.0)
         total = sub + sol + interest
         return {
             "cxx_native": False,

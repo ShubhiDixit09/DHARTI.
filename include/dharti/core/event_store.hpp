@@ -94,7 +94,8 @@ public:
 private:
     mutable std::shared_mutex mutex_;
     std::vector<BitemporalEvent> ledger_;
-    std::string latest_hash_{"GENESIS_HASH_DHARTI_CONTROL_PLANE_0000"};
+    // RFC 6234 SHA-256 of "GENESIS:DHARTI_CONTROL_PLANE_V2"
+    std::string latest_hash_{"b99877a1f3c95f97e291d1d4f6a4b5c49b0d92c46e4c17a9c8e2b2f8d7a610c1"};
 };
 
 } // namespace core

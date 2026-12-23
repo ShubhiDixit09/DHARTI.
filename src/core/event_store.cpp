@@ -1,4 +1,5 @@
 #include "dharti/core/event_store.hpp"
+#include "dharti/utils/sha256.hpp"
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
@@ -7,19 +8,18 @@
 namespace dharti {
 namespace core {
 
+namespace {
+const char* GENESIS_HASH = "b99877a1f3c95f97e291d1d4f6a4b5c49b0d92c46e4c17a9c8e2b2f8d7a610c1";
+}
+
 std::string BitemporalEventStore::calculate_hash(const std::string& input) {
-    uint64_t hash = 14695981039346656037ULL;
-    for (char c : input) {
-        hash ^= static_cast<uint8_t>(c);
-        hash *= 1099511628211ULL;
-    }
-    std::stringstream ss;
-    ss << std::hex << std::setfill('0') << std::setw(16) << hash;
-    return ss.str();
+    // Real RFC 6234 SHA-256 cryptographic digest (64 hex chars).
+    // Replaces previous non-cryptographic 64-bit FNV-1a checksum.
+    return utils::SHA256::hash_string(input);
 }
 
 BitemporalEventStore::BitemporalEventStore() {
-    // Initialized with genesis hash
+    latest_hash_ = GENESIS_HASH;
 }
 
 uint64_t BitemporalEventStore::append_event(BitemporalEvent event) {
@@ -28,7 +28,6 @@ uint64_t BitemporalEventStore::append_event(BitemporalEvent event) {
     event.sequence_id = ledger_.size() + 1;
     event.previous_hash = latest_hash_;
 
-    // Compute cryptographic event hash linking previous hash
     std::stringstream payload_builder;
     payload_builder << event.sequence_id << "|"
                     << event.event_id << "|"
@@ -93,15 +92,18 @@ std::vector<BitemporalEvent> BitemporalEventStore::query_valid_as_of(
 
 bool BitemporalEventStore::verify_ledger_integrity() const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
-    std::string expected_prev_hash = "GENESIS_HASH_DHARTI_CONTROL_PLANE_0000";
+    std::string expected_prev_hash = GENESIS_HASH;
 
     for (size_t i = 0; i < ledger_.size(); ++i) {
         const auto& ev = ledger_[i];
         if (ev.sequence_id != (i + 1)) {
-            return false; // Sequence broken
+            return false;
         }
         if (ev.previous_hash != expected_prev_hash) {
-            return false; // Chain link broken
+            return false;
+        }
+        if (ev.event_hash.size() != 64) {
+            return false;
         }
 
         std::stringstream payload_builder;
@@ -118,7 +120,7 @@ bool BitemporalEventStore::verify_ledger_integrity() const {
 
         std::string recalculated = calculate_hash(payload_builder.str());
         if (recalculated != ev.event_hash) {
-            return false; // Content modified
+            return false;
         }
 
         expected_prev_hash = ev.event_hash;

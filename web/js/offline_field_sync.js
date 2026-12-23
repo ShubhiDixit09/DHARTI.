@@ -1,12 +1,13 @@
-"""DHARTI v2.0 Offline-First Mobile Field Survey Queue (IndexedDB).
-
-Provides field revenue surveyors with genuine offline data collection:
-- GPS coordinate & accuracy capture via navigator.geolocation
-- Optional photo attachment metadata & base64 staging
-- Client UUID idempotency keys preventing duplicate records on retry
-- Conflict surfacing when server parcel data changed after offline capture
-- Automatic sync when browser connectivity returns
-"""
+/**
+ * DHARTI v2.0 Offline-First Mobile Field Survey Queue (IndexedDB).
+ *
+ * Provides field revenue surveyors with genuine offline data collection:
+ * - GPS coordinate & accuracy capture via navigator.geolocation
+ * - Optional photo attachment metadata & base64 staging
+ * - Client UUID idempotency keys preventing duplicate records on retry
+ * - Conflict surfacing when server parcel data changed after offline capture
+ * - Automatic sync when browser connectivity returns
+ */
 
 (function () {
   "use strict";

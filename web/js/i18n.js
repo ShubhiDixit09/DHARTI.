@@ -60,7 +60,7 @@ const DEFAULT_TRANSLATIONS = {
     btn_reconcile_pfms: "Reconcile PFMS Bank Disbursement",
     btn_complete_possession: "Confirm Field Handover → Recalculate PCI",
     footer_managed: "Portal Content Managed by: Department of Land Resources (DoLR), Ministry of Rural Development, New Delhi",
-    footer_hosting: "Hosting: Neon Cloud PostgreSQL & Google Drive Immutable Vault",
+    footer_hosting: "Database: PostgreSQL+PostGIS (Prod) / SQLite (Local Dev)",
     gis_spotlight_badge: "SHOWCASE COMPONENT • INTERACTIVE GIS CADASTRAL MAP",
     gis_spotlight_title: "🗺️ Live 12.0 Km Corridor Cadastral Alignment & High Court Stay Map",
     gis_spotlight_desc: "Directly inspect Bhoomi Rashi cadastral polygons, RoW centerlines, high-resolution satellite imagery, and the ex-parte High Court injunction severance point at Km 5.0 halting highway paving."
@@ -329,7 +329,7 @@ class I18nManager {
       // Scraper Hub
       { sel: '.scraper-hub-title', isHtml: true, en: '<span>🏛️</span> Federated Multi-Source Scraper Hub (15 Official Indian Portals)', hi: '<span>🏛️</span> फेडरेटेड बहु-स्रोत स्क्रैपर हब (15 आधिकारिक भारतीय पोर्टल)' },
       { sel: '.scraper-hub-subtitle', en: 'Pure C++17 Multi-Threaded Engine (RFC 6234 SHA-256 Checksums • In-Memory Deduplication Cache • Sub-Second Ingestion)', hi: 'विशुद्ध C++17 मल्टी-थ्रेडेड इंजन (RFC 6234 SHA-256 चेकसम • इन-मेमोरी डुप्लिकेशन कैश • उप-सेकंड अंतर्ग्रहण)' },
-      { sel: '.badge-portals-online', en: '✓ 15 / 15 PORTALS OPERATIONAL', hi: '✓ 15 / 15 पोर्टल क्रियाशील' },
+      { sel: '.badge-portals-online', en: 'ADAPTER REGISTRY (HONEST STATUS)', hi: 'एडॉप्टर रजिस्ट्री (सत्यापित स्थिति)' },
       { sel: '#btn-scrape-all-portals span', en: '⚡ Run Concurrent 15-Agency Scrape', hi: '⚡ एकसाथ 15-एजेंसियों का स्क्रैप चलाएं' },
       { sel: '.portal-cat-btn[data-cat="ALL"]', en: 'All Portals (15)', hi: 'सभी पोर्टल (15)' },
       { sel: '.portal-cat-btn[data-cat="CLEARANCES_ENVIRONMENT"]', en: 'Clearances & Environment (2)', hi: 'अनापत्ति एवं पर्यावरण (2)' },

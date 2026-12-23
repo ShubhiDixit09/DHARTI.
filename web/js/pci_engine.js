@@ -5,55 +5,77 @@
 
 class PCIEngine {
   static computePCI(parcels, corridorLengthKm) {
-    // 1. Filter ready intervals
-    const readyIntervals = parcels
-      .filter(p => p.state === "ConstructionReady")
-      .map(p => ({ start: p.chainage_start_km, end: p.chainage_end_km, id: p.parcel_id }));
-
-    if (readyIntervals.length === 0) {
-      return {
-        pci: 0.0,
-        maxContinuousFrontageKm: 0.0,
-        totalReadyKm: 0.0,
-        mergedSegments: []
-      };
+    // Exact sweep-line overlap evaluation mirroring src/native/pci_engine.cpp v2:
+    // A chainage span is ConstructionReady iff activeReady > 0 && activeBlocked === 0.
+    if (!corridorLengthKm || corridorLengthKm <= 0 || !Array.isArray(parcels) || parcels.length === 0) {
+      return { pci: 0.0, maxContinuousFrontageKm: 0.0, totalReadyKm: 0.0, mergedSegments: [] };
     }
 
-    // 2. Sort intervals primarily by start ascending, secondarily by end descending
-    readyIntervals.sort((a, b) => {
-      if (Math.abs(a.start - b.start) > 1e-4) {
-        return a.start - b.start;
-      }
-      return b.end - a.end;
-    });
-
-    // 3. Merge contiguous intervals
-    const merged = [];
-    let curStart = readyIntervals[0].start;
-    let curEnd = readyIntervals[0].end;
-
-    for (let i = 1; i < readyIntervals.length; i++) {
-      const next = readyIntervals[i];
-      if (next.start <= curEnd + 0.0001) {
-        curEnd = Math.max(curEnd, next.end);
+    const events = [];
+    for (const p of parcels) {
+      const s = Math.max(0.0, Number(p.chainage_start_km || 0));
+      const e = Math.min(Number(corridorLengthKm), Number(p.chainage_end_km || 0));
+      if (e <= s + 1e-9) continue;
+      if (p.state === "ConstructionReady") {
+        events.push({ pos: s, r: 1, b: 0 });
+        events.push({ pos: e, r: -1, b: 0 });
       } else {
-        merged.push({ start: curStart, end: curEnd, length: curEnd - curStart });
-        curStart = next.start;
-        curEnd = next.end;
+        events.push({ pos: s, r: 0, b: 1 });
+        events.push({ pos: e, r: 0, b: -1 });
       }
     }
-    merged.push({ start: curStart, end: curEnd, length: curEnd - curStart });
+    if (events.length === 0) {
+      return { pci: 0.0, maxContinuousFrontageKm: 0.0, totalReadyKm: 0.0, mergedSegments: [] };
+    }
+    events.sort((a, b) => a.pos - b.pos);
 
-    // 4. Max continuous stretch & total ready stretch
-    let maxRun = 0.0;
+    const merged = [];
+    let curStart = null;
+    let activeReady = 0;
+    let activeBlocked = 0;
     let totalReady = 0.0;
-    for (const seg of merged) {
-      if (seg.length > maxRun) maxRun = seg.length;
-      totalReady += seg.length;
+    let maxRun = 0.0;
+    let curRun = 0.0;
+
+    let i = 0;
+    while (i < events.length) {
+      const x0 = events[i].pos;
+      while (i < events.length && Math.abs(events[i].pos - x0) <= 1e-9) {
+        activeReady += events[i].r;
+        activeBlocked += events[i].b;
+        i++;
+      }
+      if (i >= events.length) break;
+      const x1 = events[i].pos;
+      const span = x1 - x0;
+      if (span <= 1e-9) continue;
+      if (activeBlocked > 0) {
+        if (curStart !== null) {
+          merged.push({ start: +curStart.toFixed(3), end: +x0.toFixed(3), length: +(x0 - curStart).toFixed(3) });
+          curStart = null;
+        }
+        curRun = 0.0;
+      } else if (activeReady > 0) {
+        if (curStart === null) curStart = x0;
+        totalReady += span;
+        curRun += span;
+        if (curRun > maxRun) maxRun = curRun;
+      } else {
+        if (curStart !== null) {
+          merged.push({ start: +curStart.toFixed(3), end: +x0.toFixed(3), length: +(x0 - curStart).toFixed(3) });
+          curStart = null;
+        }
+        curRun = 0.0;
+      }
+    }
+    if (curStart !== null) {
+      const lastX = events[events.length - 1].pos;
+      if (lastX > curStart + 1e-9) {
+        merged.push({ start: +curStart.toFixed(3), end: +lastX.toFixed(3), length: +(lastX - curStart).toFixed(3) });
+      }
     }
 
-    const pci = corridorLengthKm > 0 ? Math.min(100.0, (maxRun / corridorLengthKm) * 100.0) : 0.0;
-
+    const pci = Math.min(100.0, (maxRun / corridorLengthKm) * 100.0);
     return {
       pci: parseFloat(pci.toFixed(2)),
       maxContinuousFrontageKm: parseFloat(maxRun.toFixed(2)),
@@ -83,6 +105,8 @@ class PCIEngine {
       rankings.push({
         parcel_id: cand.parcel_id,
         survey_number: cand.survey_number,
+        chainage_start_km: cand.chainage_start_km,
+        chainage_end_km: cand.chainage_end_km,
         owner_name: cand.owner_name,
         current_state: cand.state,
         simulated_pci: simResult.pci,
@@ -109,7 +133,7 @@ class PCIEngine {
 
   static async computePCINative(parcels, corridorLengthKm) {
     try {
-      const resp = await fetch("/api/pci/calculate", {
+      const resp = await fetch((window.DHARTI_API_URL || "") + "/api/pci/calculate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ corridor_length_km: corridorLengthKm, parcels })

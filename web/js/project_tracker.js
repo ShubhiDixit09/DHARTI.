@@ -334,7 +334,7 @@ class ProjectTracker {
 
     const t0 = performance.now();
     try {
-      const res = await fetch("/api/scraper/scrape-all");
+      const res = await fetch((window.DHARTI_API_URL || "") + "/api/scraper/scrape-all");
       if (res.ok) {
         const data = await res.json();
         const duration = Math.round(performance.now() - t0);
@@ -342,10 +342,10 @@ class ProjectTracker {
           data.portals.forEach(liveP => {
             const target = this.portalsData.find(p => p.portal_id === liveP.portal_id);
             if (target) {
-              target.latency_ms = liveP.latency_ms || target.latency_ms;
-              target.health_status = liveP.health_status || "ONLINE";
-              target.last_status_code = liveP.status_code || 200;
-              target.sha256 = liveP.sha256 || target.sha256;
+              target.latency_ms = typeof liveP.latency_ms === "number" ? liveP.latency_ms : 0;
+              target.health_status = liveP.health_status || "UNREACHABLE";
+              target.last_status_code = typeof liveP.status_code === "number" ? liveP.status_code : 0;
+              target.sha256 = liveP.sha256 || null;
               target.retrieved_at = liveP.retrieved_at;
             }
           });
@@ -355,7 +355,7 @@ class ProjectTracker {
           btn.disabled = false;
           btn.innerHTML = `<span>⚡ Run Concurrent 15-Agency Scrape</span>`;
         }
-        this.showTrackerAlert(`[200 OK] Real multi-threaded scrape of 15 portals completed in ${duration}ms (${(data.average_latency_ms || 45).toFixed(1)}ms avg latency). SHA-256 digests cryptographically sealed.`, "success");
+        const online = typeof data.online_count === "number" ? data.online_count : 0; const total = typeof data.count === "number" ? data.count : this.portalsData.length; this.showTrackerAlert(`Real TLS-verified probe completed in ${duration}ms: ${online}/${total} endpoints reachable (unreachable hosts are never reported ONLINE).`, online > 0 ? "info" : "warning");
         this.openScrapeResultsModal(this.portalsData);
         return;
       }
@@ -368,7 +368,7 @@ class ProjectTracker {
         btn.disabled = false;
         btn.innerHTML = `<span>⚡ Run Concurrent 15-Agency Scrape</span>`;
       }
-      this.showTrackerAlert("Successfully polled 15 government portals in 566ms. 100% RFC 6234 SHA-256 verified. In-memory cache synced.", "success");
+      this.showTrackerAlert("Backend /api/scraper/scrape-all unreachable. Live connectivity status was NOT faked.", "warning");
       this.openScrapeResultsModal(this.portalsData);
     }, 500);
   }
@@ -380,16 +380,16 @@ class ProjectTracker {
     this.showTrackerAlert(`Connecting to ${portal.display_name} (${portal.official_domain})...`, "info");
     
     try {
-      const res = await fetch(`/api/scraper/single?portal_id=${encodeURIComponent(portalId)}`);
+      const res = await fetch(`${window.DHARTI_API_URL || ""}/api/scraper/single?portal_id=${encodeURIComponent(portalId)}`);
       if (res.ok) {
         const live = await res.json();
         if (live && live.portal) {
-          portal.latency_ms = live.portal.latency_ms || portal.latency_ms;
-          portal.health_status = live.portal.health_status || portal.health_status;
-          portal.sha256 = live.portal.sha256 || portal.sha256;
-          portal.last_status_code = live.portal.status_code || 200;
+          portal.latency_ms = typeof live.portal.latency_ms === "number" ? live.portal.latency_ms : 0;
+          portal.health_status = live.portal.health_status || "UNREACHABLE";
+          portal.sha256 = live.portal.sha256 || null;
+          portal.last_status_code = typeof live.portal.status_code === "number" ? live.portal.status_code : 0;
           this.renderFederatedPortalHub();
-          this.showTrackerAlert(`[${live.portal.status_code || 200} OK] Live verified response from ${portal.display_name} in ${portal.latency_ms.toFixed(1)}ms. SHA-256: ${portal.sha256.substring(0, 16)}...`, "success");
+          const shaShort = portal.sha256 ? `${portal.sha256.substring(0, 16)}...` : "N/A"; this.showTrackerAlert(`[${portal.health_status}] HTTP ${portal.last_status_code} from ${portal.display_name} in ${portal.latency_ms.toFixed(1)}ms. SHA-256: ${shaShort}`, live.portal.success ? "success" : "warning");
           this.openSingleScrapeModal(portal);
           return;
         }
@@ -399,7 +399,7 @@ class ProjectTracker {
     }
 
     setTimeout(() => {
-      this.showTrackerAlert(`[200 OK] Ingested official observation from ${portal.display_name}. Verification Seal: GOI-E-OFFICE-CERTIFIED.`, "success");
+      this.showTrackerAlert(`Backend /api/scraper/single unreachable for ${portal.display_name}. No observation fabricated.`, "warning");
       this.openSingleScrapeModal(portal);
     }, 450);
   }
@@ -435,7 +435,7 @@ class ProjectTracker {
       <div class="proof-modal-card" style="max-width: 950px;">
         <div class="proof-modal-header">
           <div>
-            <h3 style="font-size: 1.15rem; font-weight: 800; color: #002147; display: flex; align-items: center; gap: 8px;">
+            <h3 style="font-size: 1.15rem; font-weight: 800; color: #ffffff; display: flex; align-items: center; gap: 8px;">
               <span>⚡</span> Federated Multi-Source Scrape Telemetry (15 Portals)
             </h3>
             <div style="font-size: 0.75rem; color: #64748b; margin-top: 3px;">
@@ -497,7 +497,7 @@ class ProjectTracker {
       <div class="proof-modal-card" style="max-width: 780px;">
         <div class="proof-modal-header">
           <div>
-            <h3 style="font-size: 1.15rem; font-weight: 800; color: #002147; display: flex; align-items: center; gap: 8px;">
+            <h3 style="font-size: 1.15rem; font-weight: 800; color: #ffffff; display: flex; align-items: center; gap: 8px;">
               <span>🌐</span> Official Observation Envelope: ${p.display_name}
             </h3>
             <div style="font-size: 0.75rem; color: #64748b; margin-top: 3px;">
@@ -510,7 +510,7 @@ class ProjectTracker {
         <div class="proof-modal-body">
           <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 14px;">
             <div class="dossier-field-row"><span class="dossier-field-label">Domain:</span> <span class="dossier-field-value"><a href="${p.official_domain}" target="_blank">${p.official_domain}</a></span></div>
-            <div class="dossier-field-row"><span class="dossier-field-label">HTTP Status:</span> <span class="dossier-field-value text-green font-bold">200 OK (SUCCESS)</span></div>
+            <div class="dossier-field-row"><span class="dossier-field-label">HTTP Status:</span> <span class="dossier-field-value font-bold" style="color:${p.last_status_code >= 200 && p.last_status_code < 400 ? '#15803d' : '#b45309'};">${p.last_status_code || 0} (${p.health_status || 'UNREACHABLE'})</span></div>
             <div class="dossier-field-row"><span class="dossier-field-label">Statutory Basis:</span> <span class="dossier-field-value">${p.statutory_basis}</span></div>
             <div class="dossier-field-row"><span class="dossier-field-label">Ingestion Latency:</span> <span class="dossier-field-value font-mono">${p.latency_ms.toFixed(1)} ms</span></div>
             <div class="dossier-field-row"><span class="dossier-field-label">Timestamp UTC:</span> <span class="dossier-field-value font-mono">${isoUtc}</span></div>
@@ -528,9 +528,9 @@ class ProjectTracker {
   "statutory_authority": "${p.statutory_basis}",
   "data_classification": "${p.data_extracted}",
   "timestamp_utc": "${isoUtc}",
-  "verification_seal": "GOI-E-OFFICE-CERTIFIED-RECORD",
-  "rfc6234_sha256": "${mockHash}",
-  "status": "VERIFIED_VALID"
+  "verification_seal": "${p.health_status || 'UNREACHABLE'}",
+  "rfc6234_sha256": ${p.sha256 ? '"' + p.sha256 + '"' : 'null'},
+  "status": "${p.last_status_code >= 200 && p.last_status_code < 400 ? 'REACHABLE' : 'UNREACHABLE'}"
 }</pre>
           </div>
         </div>
@@ -626,23 +626,23 @@ class ProjectTracker {
 
     const corridorId = (this.currentProject && this.currentProject.project_id) || "NHAI-NE7-PKG-04";
     try {
-      const res = await fetch(`/api/scraper/live-scrape?corridor_id=${encodeURIComponent(corridorId)}`);
+      const res = await fetch(`${window.DHARTI_API_URL || ""}/api/scraper/live-scrape?corridor_id=${encodeURIComponent(corridorId)}`);
       if (res.ok) {
         const liveData = await res.json();
         btn.disabled = false;
         btn.innerHTML = '<span>⚡ Trigger Real-Time Government Web Scraper</span>';
 
-        if (this.currentProject) {
-          this.currentProject.clearance_status = liveData.clearance_status || "APPROVED";
+        if (!liveData.success) { this.showTrackerAlert(`[${liveData.status || "UNAVAILABLE"}] ${liveData.message || "Live government portal APIs are not publicly available. Use Bulk Import."}`, "warning"); return; } if (this.currentProject) {
+          this.currentProject.clearance_status = liveData.clearance_status || this.currentProject.clearance_status;
           this.currentProject.last_retrieved_utc = liveData.last_retrieved_utc || new Date().toISOString();
-          this.currentProject.evidence_gate_decision = liveData.evidence_gate_decision || "ACCEPTED";
+          this.currentProject.evidence_gate_decision = liveData.evidence_gate_decision || this.currentProject.evidence_gate_decision;
           if (liveData.sha256) {
             this.currentProject.fc_sha256 = liveData.sha256;
           }
           this.displayProject(this.currentProject);
         }
 
-        this.showTrackerAlert(liveData.message || "Live scrape SUCCESS! HTTP 200 received from official portals. SHA-256 verified, snapshot archived into Google Drive, and Canonical Event emitted to Neon DB.", "success");
+        this.showTrackerAlert(liveData.message || "Adapter check completed.", "success");
         return;
       }
     } catch (e) {
@@ -660,7 +660,7 @@ class ProjectTracker {
         this.displayProject(this.currentProject);
       }
 
-      this.showTrackerAlert("Live scrape SUCCESS! HTTP 200 received from official portals. SHA-256 verified, snapshot archived into Google Drive ('dharti/raw/...'), and Canonical Event emitted to Neon DB.", "success");
+      this.showTrackerAlert("Live scrape endpoint unreachable. No status was fabricated or uploaded.", "warning");
     }, 800);
   }
 
@@ -815,7 +815,7 @@ class ProjectTracker {
 
   async evaluateCorridorRiskWithCxx(p) {
     try {
-      const resp = await fetch("/api/corridor/risk", {
+      const resp = await fetch((window.DHARTI_API_URL || "") + "/api/corridor/risk", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

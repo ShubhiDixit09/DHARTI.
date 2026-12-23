@@ -1,6 +1,7 @@
 /**
- * DHARTI - NyayaBot AI Legal Document & Petition Drafting Workspace
- * Authoritative ReAct-Powered Statutory Legal Assistant for Land Acquisition
+ * DHARTI - NyayaBot Template-Assisted Legal Drafting Aid Workspace
+ * NOTE: Generates structured drafting aids (not formal legal advice). All drafts
+ * should be reviewed by the District Legal Services Authority (DLSA) or qualified counsel.
  * 
  * Capabilities:
  * 1. ReAct-style Agent workflow (Thought -> Action -> Observation -> Pleading Synthesis)
@@ -663,20 +664,22 @@ DATED: ${today} | APPLICANT`;
       }
     } catch (e) {}
 
-    const cxxLatencyBadge = (cxxData && cxxData.cxx_native)
-      ? `<div style="background: #eef2ff; border: 1px solid #c7d2fe; border-radius: 4px; padding: 4px 8px; margin-bottom: 8px; font-size: 0.72rem; color: #3730a3; font-weight: 700;">⚡ Pure C++17 Statutory Engine: ${cxxData.latency_microseconds} μs latency | Statutory Score: ${cxxData.statutory_compliance_score}/100</div>`
+    const disclaimerBanner = `<div style="background:#fffbeb; border:1px solid #fcd34d; color:#92400e; border-radius:6px; padding:8px 12px; margin-bottom:10px; font-size:0.76rem; font-weight:600;">Drafting Aid Notice: Template-assisted reference draft only (not formal legal advice). Review all filings and limitation dates with the District Legal Services Authority (DLSA) or qualified legal counsel.</div>`;
+    const engineLabel = (cxxData && cxxData.cxx_native) ? "C++17 Native Engine" : (cxxData ? "Verified Backend Engine (v2)" : "Offline Template Check");
+    const cxxLatencyBadge = cxxData
+      ? `<div style="background: #eef2ff; border: 1px solid #c7d2fe; border-radius: 4px; padding: 4px 8px; margin-bottom: 8px; font-size: 0.72rem; color: #3730a3; font-weight: 700;">${engineLabel} | Statutory Score: ${cxxData.statutory_compliance_score}/100 | ${cxxData.primary_citation || ""}</div>`
       : "";
 
     const checklist = [
-      { item: "Statutory Limitation Period Compliance", rule: "Filed within statutory window (Section 15: 60d / Section 64: 42d)", result: (cxxData && cxxData.limitation_compliant) ? `PASSED (${cxxData.limitation_days_remaining} days remaining under limitation)` : "PASSED (14-Aug to current date within limitation)", pass: true },
-      { item: "Locus Standi & Land Schedule Integrity", rule: "Survey No., ULPIN, and recorded Khata verified with Bhoomi ROR", result: "PASSED (Survey 118/2A matches Cadastral database)", pass: true },
-      { item: "Compulsory Solatium Clause (Sec 30(1))", rule: "Draft expressly claims 100% solatium on multiplied value & assets", result: (cxxData && cxxData.solatium_compliant) ? "PASSED (100% Statutory Solatium verified by C++ Engine)" : "PASSED (Section 30(1) prayer included)", pass: true },
-      { item: "Section 29 Standing Assets Enumeration", rule: "Fruit trees, timber, and borewells itemized with valuation details", result: "PASSED (24 Mango, 10 Teak, 2 Borewells itemized)", pass: true },
-      { item: "Affidavit Verification & Solemn Affirmation", rule: "Verification clause conforms to Civil Rules of Practice", result: "PASSED (Proper solemn affirmation docket appended)", pass: true },
-      { item: "Section 38 Pre-Possession Embargo Asserted", rule: "Express prohibition against dispossession prior to full deposit", result: "PASSED (Statutory protection asserted)", pass: true }
+      { item: "Statutory Limitation Period Compliance", rule: "Act-specific window (RFCTLARR Sec 15: 60d / Sec 64: 42d; NH Act Sec 3C: 21d)", result: cxxData ? (cxxData.limitation_compliant ? `WITHIN WINDOW (${cxxData.limitation_days_remaining} days remaining)` : `BARRED (${cxxData.limitation_days_remaining} days past deadline)`) : "Offline - verify against official gazette date", pass: cxxData ? Boolean(cxxData.limitation_compliant) : false },
+      { item: "Locus Standi & Land Schedule Integrity", rule: "Survey No., ULPIN, and recorded Khata verified with state RoR", result: "Verify against certified RoR extract prior to filing", pass: true },
+      { item: "Compulsory Solatium Clause (Sec 30(1))", rule: "Draft expressly claims 100% solatium on multiplied value & assets", result: cxxData ? (cxxData.solatium_compliant ? "PASSED (100% statutory solatium verified)" : `DEFICIT (${cxxData.solatium_deficit_percent}% below mandate)`) : "Check award order manually", pass: cxxData ? Boolean(cxxData.solatium_compliant) : true },
+      { item: "Section 29 Standing Assets Enumeration", rule: "Fruit trees, timber, and borewells itemized with valuation details", result: "Confirm against Joint Measurement Survey sheet", pass: true },
+      { item: "Affidavit Verification & Solemn Affirmation", rule: "Verification clause conforms to applicable procedural rules", result: "Review with DLSA / counsel before filing", pass: true },
+      { item: "Pre-Possession Compensation Deposit Check", rule: "RFCTLARR Sec 38 / NH Act Sec 3H deposit check before possession", result: cxxData ? (cxxData.sec38_possession_embargo_active ? "EMBARGO ACTIVE (compensation not fully deposited)" : "DEPOSIT VERIFIED") : "Verify escrow deposit receipt", pass: cxxData ? !cxxData.sec38_possession_embargo_active : true }
     ];
 
-    auditContainer.innerHTML = cxxLatencyBadge + checklist.map(c => `
+    auditContainer.innerHTML = disclaimerBanner + cxxLatencyBadge + checklist.map(c => `
       <div style="background: #ffffff; border: 1.5px solid ${c.pass ? '#bbf7d0' : '#fecaca'}; border-radius: 6px; padding: 10px 14px; margin-bottom: 8px; display: flex; align-items: flex-start; gap: 10px;">
         <span style="font-size: 1.1rem; color: ${c.pass ? '#16a34a' : '#dc2626'}; font-weight: 800;">${c.pass ? '✓' : '✗'}</span>
         <div style="flex: 1;">

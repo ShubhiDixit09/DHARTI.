@@ -6,54 +6,118 @@
 
 namespace {
 
-struct RawInterval {
-    double start;
-    double end;
+struct SweepEvent {
+    double pos;
+    int ready_delta;
+    int blocked_delta;
 };
 
-// Merges sorted intervals and returns {total_ready_length, max_continuous_length}
-std::pair<double, double> merge_and_calculate_runs(std::vector<RawInterval>& intervals) {
-    if (intervals.empty()) {
-        return {0.0, 0.0};
+struct SweepMetrics {
+    double total_ready;
+    double total_blocked_overlap;
+    double max_continuous_ready;
+};
+
+// Exact sweep-line interval evaluation.
+// A chainage sub-segment [x0, x1] is ConstructionReady if and only if:
+//   active_ready_count > 0 AND active_blocked_count == 0.
+// This prevents a blocked overlapping parcel (opposite carriageway, sub-division,
+// utility corridor, or contested pocket) from being falsely counted as ready.
+SweepMetrics compute_sweep_line(
+    double total_length,
+    const ChainageInterval* intervals,
+    int count,
+    int override_ready_parcel_id
+) {
+    if (count <= 0 || total_length <= 0.0) {
+        return {0.0, 0.0, 0.0};
     }
 
-    std::sort(intervals.begin(), intervals.end(), [](const RawInterval& a, const RawInterval& b) {
-        if (std::abs(a.start - b.start) > 1e-9) {
-            return a.start < b.start;
+    std::vector<SweepEvent> events;
+    events.reserve(static_cast<size_t>(count) * 2);
+
+    for (int i = 0; i < count; ++i) {
+        double s = std::max(0.0, intervals[i].start_chainage);
+        double e = std::min(total_length, intervals[i].end_chainage);
+        if (e <= s + 1e-9) {
+            continue;
         }
-        return a.end < b.end;
+        bool ready = (intervals[i].is_ready != 0) ||
+                     (override_ready_parcel_id >= 0 && intervals[i].parcel_id == override_ready_parcel_id);
+        if (ready) {
+            events.push_back({s, 1, 0});
+            events.push_back({e, -1, 0});
+        } else {
+            events.push_back({s, 0, 1});
+            events.push_back({e, 0, -1});
+        }
+    }
+
+    if (events.empty()) {
+        return {0.0, 0.0, 0.0};
+    }
+
+    std::sort(events.begin(), events.end(), [](const SweepEvent& a, const SweepEvent& b) {
+        if (std::abs(a.pos - b.pos) > 1e-9) {
+            return a.pos < b.pos;
+        }
+        // Apply deltas at the same coordinate before evaluating the next span
+        return a.pos < b.pos;
     });
 
     double total_ready = 0.0;
+    double total_blocked_overlap = 0.0;
     double max_run = 0.0;
+    double current_run = 0.0;
 
-    double current_start = intervals[0].start;
-    double current_end = intervals[0].end;
+    int active_ready = 0;
+    int active_blocked = 0;
 
-    for (size_t i = 1; i < intervals.size(); ++i) {
-        if (intervals[i].start <= current_end + 1e-9) {
-            // Overlapping or contiguous interval
-            current_end = std::max(current_end, intervals[i].end);
-        } else {
-            // Discontinuity encountered
-            double run_len = current_end - current_start;
-            total_ready += run_len;
-            if (run_len > max_run) {
-                max_run = run_len;
+    size_t idx = 0;
+    while (idx < events.size()) {
+        double x0 = events[idx].pos;
+        while (idx < events.size() && std::abs(events[idx].pos - x0) <= 1e-9) {
+            active_ready += events[idx].ready_delta;
+            active_blocked += events[idx].blocked_delta;
+            ++idx;
+        }
+
+        if (idx >= events.size()) {
+            break;
+        }
+
+        double x1 = events[idx].pos;
+        double span = x1 - x0;
+        if (span <= 1e-9) {
+            continue;
+        }
+
+        if (active_blocked > 0) {
+            total_blocked_overlap += span;
+            if (current_run > max_run) {
+                max_run = current_run;
             }
-            current_start = intervals[i].start;
-            current_end = intervals[i].end;
+            current_run = 0.0;
+        } else if (active_ready > 0) {
+            total_ready += span;
+            current_run += span;
+            if (current_run > max_run) {
+                max_run = current_run;
+            }
+        } else {
+            // Uncovered gap in corridor breaks physical continuity
+            if (current_run > max_run) {
+                max_run = current_run;
+            }
+            current_run = 0.0;
         }
     }
 
-    // Final segment
-    double last_run = current_end - current_start;
-    total_ready += last_run;
-    if (last_run > max_run) {
-        max_run = last_run;
+    if (current_run > max_run) {
+        max_run = current_run;
     }
 
-    return {total_ready, max_run};
+    return {total_ready, total_blocked_overlap, max_run};
 }
 
 } // anonymous namespace
@@ -66,26 +130,17 @@ DHARTI_API int compute_pci_native(
     int count,
     PCIResult* out_result
 ) {
-    if (!out_result || total_length <= 0.0) {
+    if (!out_result || total_length <= 0.0 || (count > 0 && !intervals)) {
         return -1;
     }
 
-    std::vector<RawInterval> ready_intervals;
-    ready_intervals.reserve(count);
-
-    for (int i = 0; i < count; ++i) {
-        if (intervals[i].is_ready != 0 && intervals[i].end_chainage > intervals[i].start_chainage) {
-            ready_intervals.push_back({intervals[i].start_chainage, intervals[i].end_chainage});
-        }
-    }
-
-    auto [total_ready, max_run] = merge_and_calculate_runs(ready_intervals);
+    SweepMetrics m = compute_sweep_line(total_length, intervals, count, -1);
 
     out_result->total_length = total_length;
-    out_result->total_ready_length = total_ready;
-    out_result->total_blocked_length = std::max(0.0, total_length - total_ready);
-    out_result->max_continuous_ready_length = max_run;
-    out_result->pci = (total_length > 0.0) ? (max_run / total_length) : 0.0;
+    out_result->total_ready_length = m.total_ready;
+    out_result->total_blocked_length = std::max(0.0, total_length - m.total_ready);
+    out_result->max_continuous_ready_length = m.max_continuous_ready;
+    out_result->pci = (total_length > 0.0) ? (m.max_continuous_ready / total_length) : 0.0;
 
     return 0;
 }
@@ -98,11 +153,10 @@ DHARTI_API int simulate_unlock_native(
     int max_candidates,
     int* actual_candidate_count
 ) {
-    if (!out_candidates || !actual_candidate_count || total_length <= 0.0) {
+    if (!out_candidates || !actual_candidate_count || total_length <= 0.0 || (count > 0 && !intervals)) {
         return -1;
     }
 
-    // Baseline calculation
     PCIResult base_result;
     if (compute_pci_native(total_length, intervals, count, &base_result) != 0) {
         return -1;
@@ -110,7 +164,6 @@ DHARTI_API int simulate_unlock_native(
 
     double baseline_max_run = base_result.max_continuous_ready_length;
 
-    // Collect all distinct blocked parcel IDs
     std::unordered_set<int> blocked_parcels;
     for (int i = 0; i < count; ++i) {
         if (intervals[i].is_ready == 0) {
@@ -121,25 +174,12 @@ DHARTI_API int simulate_unlock_native(
     std::vector<UnlockCandidate> candidates;
     candidates.reserve(blocked_parcels.size());
 
-    // For each blocked parcel, simulate flipping to ready
     for (int pid : blocked_parcels) {
-        std::vector<RawInterval> simulated_ready;
-        simulated_ready.reserve(count);
-
-        for (int i = 0; i < count; ++i) {
-            if ((intervals[i].is_ready != 0 || intervals[i].parcel_id == pid) &&
-                intervals[i].end_chainage > intervals[i].start_chainage) {
-                simulated_ready.push_back({intervals[i].start_chainage, intervals[i].end_chainage});
-            }
-        }
-
-        auto [sim_ready, sim_max_run] = merge_and_calculate_runs(simulated_ready);
-        double gain = sim_max_run - baseline_max_run;
-
-        candidates.push_back({pid, baseline_max_run, sim_max_run, gain});
+        SweepMetrics sim = compute_sweep_line(total_length, intervals, count, pid);
+        double gain = sim.max_continuous_ready - baseline_max_run;
+        candidates.push_back({pid, baseline_max_run, sim.max_continuous_ready, gain});
     }
 
-    // Rank candidates: highest gain first; tie-break on lower parcel_id
     std::sort(candidates.begin(), candidates.end(), [](const UnlockCandidate& a, const UnlockCandidate& b) {
         if (std::abs(a.unlock_gain - b.unlock_gain) > 1e-9) {
             return a.unlock_gain > b.unlock_gain;

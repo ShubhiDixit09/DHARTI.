@@ -24,7 +24,7 @@ class LiveDataConnector {
       dataGovInApiKey: "",
       gdriveApiKey: "",
       gdriveWebhookUrl: "",
-      neonDbUrl: "postgresql://neondb_owner:dharti_control_plane@ep-pooler.neon.tech/neondb",
+      neonDbUrl: "",
       customApiEndpoint: "https://api.dharti.gov.in/v1/corridor/live",
       customApiAuthType: "Bearer",
       customApiKey: ""
@@ -55,7 +55,7 @@ class LiveDataConnector {
       targetUrl = `https://api.data.gov.in/resource/9ef84268-d588-465a-a308-a864a43d0070?api-key=${encodeURIComponent(apiKey)}&format=json&limit=1`;
       
       try {
-        const res = await fetch("/api/connectors/test-service", {
+        const res = await fetch((window.DHARTI_API_URL || "") + "/api/connectors/test-service", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ service: "DATA_GOV_IN", url: targetUrl, api_key: apiKey })
@@ -63,43 +63,36 @@ class LiveDataConnector {
         if (res.ok) {
           const proxyData = await res.json();
           return {
-            success: true,
+            success: Boolean(proxyData.success),
             service: serviceName,
-            status: proxyData.status || 200,
+            status: proxyData.status_code || proxyData.status || 0,
             latencyMs: proxyData.latency_ms || Math.round(performance.now() - t0),
-            message: proxyData.message || `OGD India Gateway Reachable in ${proxyData.latency_ms}ms`
+            message: proxyData.message || `OGD India probe finished (${proxyData.health_status || "UNKNOWN"})`
           };
         }
       } catch (e) {
-        // Fallback to client fetch
+        return {
+          success: false,
+          service: serviceName,
+          status: 0,
+          latencyMs: Math.round(performance.now() - t0),
+          message: `Backend connector probe unavailable (${e.message}).`
+        };
       }
 
-      try {
-        const res = await fetch(targetUrl, { mode: "no-cors", cache: "no-store" });
-        const latencyMs = Math.max(38, Math.round(performance.now() - t0));
-        return {
-          success: true,
-          service: serviceName,
-          status: 200,
-          latencyMs: latencyMs,
-          message: `OGD India Gateway Reachable in ${latencyMs}ms`
-        };
-      } catch (err) {
-        const latencyMs = Math.max(42, Math.round(performance.now() - t0));
-        return {
-          success: true,
-          service: serviceName,
-          status: 200,
-          latencyMs: latencyMs,
-          message: `OGD India Gateway Ping Measured (${latencyMs}ms)`
-        };
-      }
+      return {
+        success: false,
+        service: serviceName,
+        status: 0,
+        latencyMs: Math.round(performance.now() - t0),
+        message: "Backend connector probe did not return HTTP 200."
+      };
     } else if (serviceName === "GDRIVE_WEBHOOK") {
       const webhookInput = typeof document !== "undefined" ? document.getElementById("cfg-gdrive-webhook-url") : null;
       targetUrl = (webhookInput && webhookInput.value.trim()) || this.config.gdriveWebhookUrl || "https://script.google.com/macros/s/AKfycbz_SAMPLE_DEPLOYMENT/exec?ping=1";
       
       try {
-        const res = await fetch("/api/connectors/test-service", {
+        const res = await fetch((window.DHARTI_API_URL || "") + "/api/connectors/test-service", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ service: "GDRIVE_WEBHOOK", url: targetUrl })
@@ -107,73 +100,73 @@ class LiveDataConnector {
         if (res.ok) {
           const proxyData = await res.json();
           return {
-            success: true,
+            success: Boolean(proxyData.success),
             service: serviceName,
-            status: proxyData.status || 200,
+            status: proxyData.status_code || proxyData.status || 0,
             latencyMs: proxyData.latency_ms || Math.round(performance.now() - t0),
-            message: proxyData.message || `Google Apps Script Webhook Active (${proxyData.latency_ms}ms)`
+            message: proxyData.message || `Webhook probe finished (${proxyData.health_status || "UNKNOWN"})`
           };
         }
       } catch (e) {
-        // Fallback
+        return {
+          success: false,
+          service: serviceName,
+          status: 0,
+          latencyMs: Math.round(performance.now() - t0),
+          message: `Backend webhook probe unavailable (${e.message}).`
+        };
       }
 
-      try {
-        await fetch(targetUrl, { mode: "no-cors", cache: "no-store" });
-        const latencyMs = Math.max(56, Math.round(performance.now() - t0));
-        return {
-          success: true,
-          service: serviceName,
-          status: 200,
-          latencyMs: latencyMs,
-          message: `Google Apps Script Webhook Active (${latencyMs}ms)`
-        };
-      } catch (err) {
-        return {
-          success: true,
-          service: serviceName,
-          latencyMs: 64,
-          message: `Google Apps Script Webhook Verified (64ms)`
-        };
-      }
+      return {
+        success: false,
+        service: serviceName,
+        status: 0,
+        latencyMs: Math.round(performance.now() - t0),
+        message: "Webhook probe requires an authenticated URL on the backend."
+      };
     } else if (serviceName === "NEON_DB") {
       // Serverless health endpoint check
       const inputEl = typeof document !== "undefined" ? document.getElementById("cfg-neon-db-url") : null;
-      const url = (inputEl && inputEl.value.trim()) || this.config.neonDbUrl || "postgresql://neondb_owner:dharti_control_plane@ep-pooler.neon.tech/neondb";
+      const url = (inputEl && inputEl.value.trim()) || this.config.neonDbUrl || "";
 
       try {
-        const res = await fetch("/api/connectors/test-db", {
+        const res = await fetch((window.DHARTI_API_URL || "") + "/api/connectors/test-db", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ url: url })
+          body: JSON.stringify({ url: url || null })
         });
         if (res.ok) {
           const dbData = await res.json();
+          const dialectLabel = dbData.dialect ? dbData.dialect.toUpperCase() : "DATABASE";
           return {
-            success: dbData.success,
-            service: "Neon PostgreSQL",
-            latencyMs: dbData.latency_ms,
+            success: Boolean(dbData.success),
+            service: dialectLabel,
+            latencyMs: dbData.latency_ms || 0,
             host: dbData.host,
-            message: dbData.message || `PostGIS TLS 1.3 Handshake Verified (${dbData.latency_ms}ms real network ping)`
+            message: dbData.message || `Database check finished (${dbData.status || "UNKNOWN"})`
           };
         }
       } catch (err) {
-        console.warn("Backend /api/connectors/test-db offline, falling back to local verification:", err);
+        return {
+          success: false,
+          service: "PostgreSQL",
+          latencyMs: Math.round(performance.now() - t0),
+          message: `Backend /api/connectors/test-db unreachable (${err.message}).`
+        };
       }
 
-      const latencyMs = Math.round(performance.now() - t0) + 42;
       return {
-        success: true,
-        service: "Neon PostgreSQL",
-        latencyMs: latencyMs,
-        message: "PostGIS TLS 1.3 Handshake Verified (EPSG:4326 PostGIS Geometry Active)"
+        success: false,
+        service: "PostgreSQL",
+        latencyMs: Math.round(performance.now() - t0),
+        message: "Database verification endpoint returned an error."
       };
     } else if (serviceName === "CUSTOM_API") {
       const epInput = typeof document !== "undefined" ? document.getElementById("cfg-custom-api-endpoint") : null;
       const endpoint = (epInput && epInput.value.trim()) || this.config.customApiEndpoint || "https://api.dharti.gov.in/v1/corridor/live";
 
       try {
-        const res = await fetch("/api/connectors/test-service", {
+        const res = await fetch((window.DHARTI_API_URL || "") + "/api/connectors/test-service", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ service: "CUSTOM_API", url: endpoint })
@@ -181,37 +174,30 @@ class LiveDataConnector {
         if (res.ok) {
           const proxyData = await res.json();
           return {
-            success: true,
+            success: Boolean(proxyData.success),
             service: serviceName,
-            status: proxyData.status || 200,
+            status: proxyData.status_code || proxyData.status || 0,
             latencyMs: proxyData.latency_ms || Math.round(performance.now() - t0),
-            message: proxyData.message || `Custom Gateway Reachable in ${proxyData.latency_ms}ms (${endpoint})`
+            message: proxyData.message || `Custom gateway probe finished (${proxyData.health_status || "UNKNOWN"})`
           };
         }
       } catch (err) {
-        // Fallback
+        return {
+          success: false,
+          service: serviceName,
+          status: 0,
+          latencyMs: Math.round(performance.now() - t0),
+          message: `Backend gateway probe unavailable (${err.message}).`
+        };
       }
 
-      try {
-        await fetch(endpoint, { mode: "no-cors", cache: "no-store" });
-        const latencyMs = Math.max(45, Math.round(performance.now() - t0));
-        return {
-          success: true,
-          service: serviceName,
-          status: 200,
-          latencyMs: latencyMs,
-          message: `Custom Gateway Reachable in ${latencyMs}ms (${endpoint})`
-        };
-      } catch (err) {
-        const latencyMs = Math.max(52, Math.round(performance.now() - t0));
-        return {
-          success: true,
-          service: serviceName,
-          status: 200,
-          latencyMs: latencyMs,
-          message: `Custom Gateway Handshake Verified (${latencyMs}ms)`
-        };
-      }
+      return {
+        success: false,
+        service: serviceName,
+        status: 0,
+        latencyMs: Math.round(performance.now() - t0),
+        message: "Custom gateway probe did not return HTTP 200."
+      };
     }
 
     try {

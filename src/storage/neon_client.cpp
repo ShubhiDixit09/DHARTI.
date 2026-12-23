@@ -5,16 +5,40 @@
 #include <fstream>
 #include <array>
 #include <algorithm>
+#include <random>
+
+#if !defined(_WIN32) && !defined(_WIN64)
+#include <unistd.h>
+#include <sys/wait.h>
+#endif
 
 namespace dharti {
 namespace storage {
+
+namespace {
+
+std::string make_temp_sql_file() {
+    std::random_device rd;
+    std::mt19937_64 gen(rd());
+    std::uniform_int_distribution<uint64_t> dist;
+    std::stringstream ss;
+#if defined(_WIN32) || defined(_WIN64)
+    const char* tmp = std::getenv("TEMP");
+    ss << (tmp ? tmp : ".") << "\\dharti_sql_" << std::hex << dist(gen) << ".sql";
+#else
+    ss << "/tmp/dharti_sql_" << std::hex << dist(gen) << ".sql";
+#endif
+    return ss.str();
+}
+
+} // namespace
 
 static std::string escape_sql(const std::string& input) {
     std::string out;
     out.reserve(input.size() * 2);
     for (char c : input) {
         if (c == '\'') out += "''";
-        else if (c == '\\') out += "\\\\";
+        else if (c == '\0') continue;
         else out += c;
     }
     return out;
@@ -23,17 +47,18 @@ static std::string escape_sql(const std::string& input) {
 NeonClient::NeonClient(std::string db_url) : m_db_url(std::move(db_url)) {
     if (m_db_url.empty()) {
         const char* env_db = std::getenv("DATABASE_URL");
-        if (env_db) {
+        if (env_db && *env_db) {
             m_db_url = env_db;
         } else {
-            // Read from .env
             std::ifstream env_file(".env");
             std::string line;
             while (std::getline(env_file, line)) {
                 if (line.rfind("DATABASE_URL=", 0) == 0) {
                     m_db_url = line.substr(13);
-                    // trim quotes
-                    if (!m_db_url.empty() && (m_db_url.front() == '"' || m_db_url.front() == '\'')) {
+                    if (!m_db_url.empty() && m_db_url.back() == '\r') m_db_url.pop_back();
+                    if (m_db_url.size() >= 2 &&
+                        ((m_db_url.front() == '"' && m_db_url.back() == '"') ||
+                         (m_db_url.front() == '\'' && m_db_url.back() == '\''))) {
                         m_db_url = m_db_url.substr(1, m_db_url.length() - 2);
                     }
                     break;
@@ -49,37 +74,76 @@ bool NeonClient::execute_sql(const std::string& sql) {
         return false;
     }
 
-    int rand_id = std::rand();
-    std::string temp_sql_file = "temp_exec_" + std::to_string(rand_id) + ".sql";
-    std::string temp_py_file = "temp_runner_" + std::to_string(rand_id) + ".py";
-
+    // Security: NEVER write database credentials into a temporary script file.
+    // Pass both DATABASE_URL and SQL file path exclusively through environment variables.
+    std::string temp_sql_file = make_temp_sql_file();
     {
-        std::ofstream out(temp_sql_file);
+        std::ofstream out(temp_sql_file, std::ios::binary);
+        if (!out) {
+            std::cerr << "[NeonClient ERROR] Unable to create temporary SQL file." << std::endl;
+            return false;
+        }
         out << sql;
     }
+
+    // Inline runner supports psycopg v3 (preferred) with psycopg2 fallback.
+    static const char* PY_RUNNER =
+        "import os, sys\n"
+        "url = os.environ.get('DHARTI_EXEC_DB_URL', '')\n"
+        "path = os.environ.get('DHARTI_EXEC_SQL_FILE', '')\n"
+        "if not url or not path: sys.exit(2)\n"
+        "try:\n"
+        "    import psycopg as pg\n"
+        "except ImportError:\n"
+        "    import psycopg2 as pg\n"
+        "with open(path, 'r', encoding='utf-8') as f: sql_text = f.read()\n"
+        "conn = pg.connect(url)\n"
+        "try:\n"
+        "    conn.autocommit = True\n"
+        "    with conn.cursor() as cur:\n"
+        "        cur.execute(sql_text)\n"
+        "finally:\n"
+        "    conn.close()\n";
+
+    int ret = -1;
+#if defined(_WIN32) || defined(_WIN64)
+    _putenv_s("DHARTI_EXEC_DB_URL", m_db_url.c_str());
+    _putenv_s("DHARTI_EXEC_SQL_FILE", temp_sql_file.c_str());
+    std::string py_script = std::string(PY_RUNNER);
+    // Execute python3/python safely reading env vars (DB URL never appears in argv)
+    std::string cmd = "python -c \"import os,sys; exec(open(os.environ['DHARTI_EXEC_SQL_FILE']+'.py').read())\"";
+    std::string helper_py = temp_sql_file + ".py";
     {
-        std::ofstream py_out(temp_py_file);
-        py_out << "import os, sys, psycopg2\n"
-               << "try:\n"
-               << "    with open(r'" << temp_sql_file << "', 'r', encoding='utf-8') as f:\n"
-               << "        sql_content = f.read()\n"
-               << "    conn = psycopg2.connect(r'" << m_db_url << "')\n"
-               << "    conn.autocommit = True\n"
-               << "    cur = conn.cursor()\n"
-               << "    cur.execute(sql_content)\n"
-               << "    cur.close()\n"
-               << "    conn.close()\n"
-               << "    sys.exit(0)\n"
-               << "except Exception as e:\n"
-               << "    print('[DB ERROR]', e, file=sys.stderr)\n"
-               << "    sys.exit(1)\n";
+        std::ofstream pf(helper_py, std::ios::binary);
+        pf << PY_RUNNER;
     }
+    ret = std::system(cmd.c_str());
+    std::remove(helper_py.c_str());
+    _putenv_s("DHARTI_EXEC_DB_URL", "");
+    _putenv_s("DHARTI_EXEC_SQL_FILE", "");
+#else
+    pid_t pid = fork();
+    if (pid == 0) {
+        setenv("DHARTI_EXEC_DB_URL", m_db_url.c_str(), 1);
+        setenv("DHARTI_EXEC_SQL_FILE", temp_sql_file.c_str(), 1);
+        char* const argv[] = {
+            const_cast<char*>("python3"),
+            const_cast<char*>("-c"),
+            const_cast<char*>(PY_RUNNER),
+            nullptr
+        };
+        execvp("python3", argv);
+        _exit(127);
+    } else if (pid > 0) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+        if (WIFEXITED(status)) {
+            ret = WEXITSTATUS(status);
+        }
+    }
+#endif
 
-    std::string cmd = "python " + temp_py_file;
-    int ret = std::system(cmd.c_str());
-
-    remove(temp_sql_file.c_str());
-    remove(temp_py_file.c_str());
+    std::remove(temp_sql_file.c_str());
     return (ret == 0);
 }
 

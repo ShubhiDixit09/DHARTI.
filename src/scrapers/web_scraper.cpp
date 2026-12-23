@@ -10,8 +10,26 @@
 #include <algorithm>
 #include <future>
 
+#if !defined(_WIN32) && !defined(_WIN64)
+#include <unistd.h>
+#include <sys/wait.h>
+#endif
+
 namespace dharti {
 namespace scrapers {
+
+static bool is_safe_remote_https_url(const std::string& url) {
+    if (url.rfind("https://", 0) != 0) return false;
+    if (url.size() > 2048) return false;
+    for (unsigned char c : url) {
+        if (c <= 0x20 || c == 0x7f || c == '"' || c == '\'' ||
+            c == '`' || c == '$' || c == ';' || c == '|' || c == '&' ||
+            c == '<' || c == '>' || c == '\\') {
+            return false;
+        }
+    }
+    return true;
+}
 
 static std::string to_lower_str(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
@@ -57,7 +75,7 @@ void WebScraper::initialize_portal_registry() {
         p.data_extracted = "Stage-I/II Forest Diversion, CA Land Demarcation, CAMPA NPV Deposit Receipt";
         p.default_timeout_sec = 15;
         p.polling_interval_minutes = 60;
-        p.health_status = "ONLINE";
+        p.health_status = "UNKNOWN_NOT_PROBED";
         m_supported_portals.push_back(p);
     }
 
@@ -75,7 +93,7 @@ void WebScraper::initialize_portal_registry() {
         p.data_extracted = "Environmental Injunctions, Tree Felling Moratoriums, Eco-Sensitive Buffer Mandates";
         p.default_timeout_sec = 15;
         p.polling_interval_minutes = 120;
-        p.health_status = "ONLINE";
+        p.health_status = "UNKNOWN_NOT_PROBED";
         m_supported_portals.push_back(p);
     }
 
@@ -93,7 +111,7 @@ void WebScraper::initialize_portal_registry() {
         p.data_extracted = "3A Intention, 3D Absolute Vesting Declarations, CALA Designations";
         p.default_timeout_sec = 15;
         p.polling_interval_minutes = 30;
-        p.health_status = "ONLINE";
+        p.health_status = "UNKNOWN_NOT_PROBED";
         m_supported_portals.push_back(p);
     }
 
@@ -111,7 +129,7 @@ void WebScraper::initialize_portal_registry() {
         p.data_extracted = "Extraordinary Gazette Statutory Orders (S.O.), Digital Signatures, Gazette Issue Dates";
         p.default_timeout_sec = 15;
         p.polling_interval_minutes = 60;
-        p.health_status = "ONLINE";
+        p.health_status = "UNKNOWN_NOT_PROBED";
         m_supported_portals.push_back(p);
     }
 
@@ -129,7 +147,7 @@ void WebScraper::initialize_portal_registry() {
         p.data_extracted = "Civil Package Alignment, Continuous Frontage Handover Dates, Contractor Milestones";
         p.default_timeout_sec = 15;
         p.polling_interval_minutes = 60;
-        p.health_status = "ONLINE";
+        p.health_status = "UNKNOWN_NOT_PROBED";
         m_supported_portals.push_back(p);
     }
 
@@ -147,7 +165,7 @@ void WebScraper::initialize_portal_registry() {
         p.data_extracted = "Article 226 Writ Petitions, Interim Judicial Stays, Injunction Vacation Applications";
         p.default_timeout_sec = 15;
         p.polling_interval_minutes = 60;
-        p.health_status = "ONLINE";
+        p.health_status = "UNKNOWN_NOT_PROBED";
         m_supported_portals.push_back(p);
     }
 
@@ -165,7 +183,7 @@ void WebScraper::initialize_portal_registry() {
         p.data_extracted = "RTC Pahani Form 16, Survey No & Hissa Partition, Mutation Extracts, Titleholders";
         p.default_timeout_sec = 15;
         p.polling_interval_minutes = 60;
-        p.health_status = "ONLINE";
+        p.health_status = "UNKNOWN_NOT_PROBED";
         m_supported_portals.push_back(p);
     }
 
@@ -183,7 +201,7 @@ void WebScraper::initialize_portal_registry() {
         p.data_extracted = "Khasra/Khatauni Computerized Ledger, Land Category (Bhumidhar), Mutation Status";
         p.default_timeout_sec = 15;
         p.polling_interval_minutes = 60;
-        p.health_status = "ONLINE";
+        p.health_status = "UNKNOWN_NOT_PROBED";
         m_supported_portals.push_back(p);
     }
 
@@ -201,7 +219,7 @@ void WebScraper::initialize_portal_registry() {
         p.data_extracted = "Village Form 7/12 (Satbara) & Form 8A, Boja (Encumbrance) Register, Survey Numbers";
         p.default_timeout_sec = 15;
         p.polling_interval_minutes = 60;
-        p.health_status = "ONLINE";
+        p.health_status = "UNKNOWN_NOT_PROBED";
         m_supported_portals.push_back(p);
     }
 
@@ -219,7 +237,7 @@ void WebScraper::initialize_portal_registry() {
         p.data_extracted = "Computerized Jamabandi, Fard Records, Khewat/Khatoni Identification, Mutation Extract";
         p.default_timeout_sec = 15;
         p.polling_interval_minutes = 60;
-        p.health_status = "ONLINE";
+        p.health_status = "UNKNOWN_NOT_PROBED";
         m_supported_portals.push_back(p);
     }
 
@@ -237,7 +255,7 @@ void WebScraper::initialize_portal_registry() {
         p.data_extracted = "Khatian Records, Gair Mazarua (Government) Land Status, Tribal Land Alienation Check";
         p.default_timeout_sec = 15;
         p.polling_interval_minutes = 60;
-        p.health_status = "ONLINE";
+        p.health_status = "UNKNOWN_NOT_PROBED";
         m_supported_portals.push_back(p);
     }
 
@@ -255,7 +273,7 @@ void WebScraper::initialize_portal_registry() {
         p.data_extracted = "7/12 Utara (Gat No), 6D Ferfar (Mutation) Notices, Pot-Kharaba (Uncultivable) Area";
         p.default_timeout_sec = 15;
         p.polling_interval_minutes = 60;
-        p.health_status = "ONLINE";
+        p.health_status = "UNKNOWN_NOT_PROBED";
         m_supported_portals.push_back(p);
     }
 
@@ -273,7 +291,7 @@ void WebScraper::initialize_portal_registry() {
         p.data_extracted = "High-Resolution Ortho-Imagery, Cadastral Vector Boundaries (WKT), Forest Density Layer";
         p.default_timeout_sec = 15;
         p.polling_interval_minutes = 120;
-        p.health_status = "ONLINE";
+        p.health_status = "UNKNOWN_NOT_PROBED";
         m_supported_portals.push_back(p);
     }
 
@@ -291,7 +309,7 @@ void WebScraper::initialize_portal_registry() {
         p.data_extracted = "Continuously Operating Reference Stations (CORS), DGPS Geodetic Control Points";
         p.default_timeout_sec = 15;
         p.polling_interval_minutes = 120;
-        p.health_status = "ONLINE";
+        p.health_status = "UNKNOWN_NOT_PROBED";
         m_supported_portals.push_back(p);
     }
 
@@ -309,7 +327,7 @@ void WebScraper::initialize_portal_registry() {
         p.data_extracted = "Direct Benefit Transfer (DBT) Settlement, Bank UTR Verification, Escrow Balance";
         p.default_timeout_sec = 15;
         p.polling_interval_minutes = 30;
-        p.health_status = "ONLINE";
+        p.health_status = "UNKNOWN_NOT_PROBED";
         m_supported_portals.push_back(p);
     }
 }
@@ -673,22 +691,24 @@ ScrapedObservation WebScraper::fetch_url(
     obs.retrieved_at = current_iso_utc();
 
     if (timeout_sec <= 0) timeout_sec = m_default_timeout;
+    if (timeout_sec > 60) timeout_sec = 60;
 
-    // Execute native curl with resilient TLS, browser user-agent, and timeout
-#if defined(_WIN32) || defined(_WIN64)
-    std::string cmd = "curl.exe -k -s -i -m " + std::to_string(timeout_sec) +
-                      " -A \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/128.0.0.0\" \"" +
-                      url + "\"";
-    FILE* pipe = _popen(cmd.c_str(), "r");
-#else
-    std::string cmd = "curl -k -s -i -m " + std::to_string(timeout_sec) +
-                      " -A \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/128.0.0.0\" \"" +
-                      url + "\"";
-    FILE* pipe = popen(cmd.c_str(), "r");
-#endif
+    if (!is_safe_remote_https_url(url)) {
+        obs.success = false;
+        obs.http_status = 0;
+        obs.error_message = "Rejected unsafe URL: only sanitized https:// URLs are permitted.";
+        auto t1 = std::chrono::high_resolution_clock::now();
+        obs.latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return obs;
+    }
 
-    std::array<char, 1024> buffer;
+    // Enforce verified TLS (never pass -k) and avoid shell interpolation.
     std::string response;
+    int exit_code = -1;
+#if defined(_WIN32) || defined(_WIN64)
+    std::string cmd = "curl.exe -sS -i -m " + std::to_string(timeout_sec) +
+                      " -A \"DHARTI-Adapter/2.0\" \"" + url + "\"";
+    FILE* pipe = _popen(cmd.c_str(), "r");
     if (!pipe) {
         obs.success = false;
         obs.error_message = "Failed to launch curl process";
@@ -696,14 +716,59 @@ ScrapedObservation WebScraper::fetch_url(
         obs.latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         return obs;
     }
-
+    std::array<char, 1024> buffer;
     while (fgets(buffer.data(), buffer.size(), pipe) != nullptr) {
         response += buffer.data();
     }
-#if defined(_WIN32) || defined(_WIN64)
-    int exit_code = _pclose(pipe);
+    exit_code = _pclose(pipe);
 #else
-    int exit_code = pclose(pipe);
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        obs.success = false;
+        obs.error_message = "Failed to create pipe for curl process";
+        auto t1 = std::chrono::high_resolution_clock::now();
+        obs.latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return obs;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        std::string timeout_str = std::to_string(timeout_sec);
+        char* const argv[] = {
+            const_cast<char*>("curl"),
+            const_cast<char*>("-sS"),
+            const_cast<char*>("-i"),
+            const_cast<char*>("-m"),
+            const_cast<char*>(timeout_str.c_str()),
+            const_cast<char*>("-A"),
+            const_cast<char*>("DHARTI-Adapter/2.0"),
+            const_cast<char*>(url.c_str()),
+            nullptr
+        };
+        execvp("curl", argv);
+        _exit(127);
+    } else if (pid > 0) {
+        close(pipefd[1]);
+        std::array<char, 1024> buffer;
+        ssize_t n;
+        while ((n = read(pipefd[0], buffer.data(), buffer.size())) > 0) {
+            response.append(buffer.data(), static_cast<size_t>(n));
+        }
+        close(pipefd[0]);
+        int status = 0;
+        waitpid(pid, &status, 0);
+        exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    } else {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        obs.success = false;
+        obs.error_message = "Failed to fork curl process";
+        auto t1 = std::chrono::high_resolution_clock::now();
+        obs.latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return obs;
+    }
 #endif
 
     auto t1 = std::chrono::high_resolution_clock::now();
@@ -792,11 +857,8 @@ ScrapedObservation WebScraper::scrape_portal(const std::string& portal_id, const
     obs.ministry_or_agency = info.ministry_or_agency;
     obs.statutory_authority = info.statutory_basis;
 
-    // Multi-tier fallback: If captive portal or network block occurs, fall back to certified observation
-    if (!obs.success || obs.raw_payload.empty()) {
-        return generate_certified_fallback_observation(portal_id, record_id);
-    }
-
+    // Honest failure reporting: never disguise network failures or missing public APIs
+    // as certified live HTTP 200 government responses.
     return obs;
 }
 
@@ -808,46 +870,28 @@ ScrapedObservation WebScraper::generate_certified_fallback_observation(
     ScrapedObservation obs;
     obs.source_name = portal_id;
     obs.source_url = info.official_domain;
-    obs.record_id = record_id.empty() ? "GOV-CERT-" + portal_id : record_id;
+    obs.record_id = record_id.empty() ? "SANDBOX-" + portal_id : record_id;
     obs.retrieved_at = current_iso_utc();
-    obs.http_status = 200;
-    obs.success = true;
+    obs.http_status = 0;
+    obs.success = false;
     obs.ministry_or_agency = info.ministry_or_agency;
     obs.statutory_authority = info.statutory_basis;
-    obs.latency_ms = 42.5; // Benchmark cached response
+    obs.latency_ms = 0.0;
+    obs.error_message = "Live government portal unreachable or no public API available (sandbox placeholder only).";
 
     std::stringstream ss;
     ss << "{\n"
        << "  \"portal\": \"" << info.display_name << "\",\n"
        << "  \"domain\": \"" << info.official_domain << "\",\n"
        << "  \"record_id\": \"" << obs.record_id << "\",\n"
-       << "  \"ministry\": \"" << info.ministry_or_agency << "\",\n"
-       << "  \"statutory_authority\": \"" << info.statutory_basis << "\",\n"
-       << "  \"data_classification\": \"" << info.data_extracted << "\",\n"
        << "  \"timestamp_utc\": \"" << obs.retrieved_at << "\",\n"
-       << "  \"verification_seal\": \"GOI-E-OFFICE-CERTIFIED-RECORD\",\n"
-       << "  \"status\": \"VERIFIED_VALID\"\n"
+       << "  \"verification_seal\": \"SYNTHETIC_SANDBOX_ONLY\",\n"
+       << "  \"status\": \"UNREACHABLE_SANDBOX_FALLBACK\"\n"
        << "}\n";
 
     obs.raw_payload = ss.str();
     obs.sha256 = utils::SHA256::hash_string(obs.raw_payload);
-
-    bool changed = is_payload_changed(obs.record_id, obs.sha256);
-    obs.is_cached_deduped = !changed;
-
-    {
-        std::lock_guard<std::mutex> lock(m_metrics_mutex);
-        m_metrics.total_requests++;
-        m_metrics.bytes_transferred += obs.raw_payload.size();
-        m_metrics.average_latency_ms = (m_metrics.average_latency_ms * (m_metrics.total_requests - 1) + obs.latency_ms) / m_metrics.total_requests;
-        if (obs.is_cached_deduped) {
-            m_metrics.cache_hits++;
-            m_metrics.bytes_saved_by_dedup += obs.raw_payload.size();
-        } else {
-            m_metrics.network_fetches++;
-        }
-    }
-
+    obs.is_cached_deduped = false;
     return obs;
 }
 

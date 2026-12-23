@@ -3,6 +3,7 @@
 #include <cmath>
 #include <sstream>
 #include <iomanip>
+#include <algorithm>
 
 namespace dharti {
 namespace services {
@@ -11,42 +12,54 @@ LegalComplianceResult NyayaBotEngine::audit_legal_compliance(const LegalComplian
     LegalComplianceResult res;
     double score = 100.0;
 
-    // 1. Statutory Limitation Period Checking
-    if (in.template_type == 1) { // Section 15(1) Objection
-        constexpr int LIMITATION_DAYS = 60; // 60 days under Section 15(1)
+    // 1. Act-specific Statutory Limitation Period Checking
+    // Explicitly distinguishes RFCTLARR Act 2013 from National Highways Act 1956.
+    if (in.template_type == 1) { // RFCTLARR Section 15(1) Objection
+        constexpr int LIMITATION_DAYS = 60;
         res.limitation_days_remaining = LIMITATION_DAYS - in.days_since_notification;
-        if (res.limitation_days_remaining < 0) {
-            res.limitation_compliant = false;
-            score -= 35.0;
-        } else {
-            res.limitation_compliant = true;
-        }
-        res.primary_statutory_citation = "RFCTLARR Act, 2013: Section 15(1) & (2)";
-        res.primary_grounds_summary = "Statutory challenge to preliminary notification on public purpose necessity, multi-crop preservation, and alternative alignment feasibility.";
-    } else if (in.template_type == 2) { // Section 64 Reference
+        res.limitation_compliant = (res.limitation_days_remaining >= 0);
+        if (!res.limitation_compliant) score -= 35.0;
+        res.primary_statutory_citation = "RFCTLARR Act, 2013: Section 15(1) & (2) [Drafting aid - review with DLSA/counsel]";
+        res.primary_grounds_summary = "Statutory objection to Section 11 preliminary notification (60-day window).";
+    } else if (in.template_type == 2) { // RFCTLARR Section 64 Reference
         constexpr int LIMITATION_DAYS = 42; // 6 weeks under Section 64(2)
         res.limitation_days_remaining = LIMITATION_DAYS - in.days_since_award;
-        if (res.limitation_days_remaining < 0) {
-            res.limitation_compliant = false;
-            score -= 35.0;
-        } else {
-            res.limitation_compliant = true;
-        }
-        res.primary_statutory_citation = "RFCTLARR Act, 2013: Section 64 read with Section 26, 29 & 30";
-        res.primary_grounds_summary = "Statutory reference to LARRA for market valuation enhancement, unassessed standing assets, and 100% solatium recalculation.";
+        res.limitation_compliant = (res.limitation_days_remaining >= 0);
+        if (!res.limitation_compliant) score -= 35.0;
+        res.primary_statutory_citation = "RFCTLARR Act, 2013: Section 64 r/w Sections 26, 29 & 30 [Drafting aid - review with DLSA/counsel]";
+        res.primary_grounds_summary = "Reference application to LARR Authority for market valuation enhancement (6-week window).";
     } else if (in.template_type == 3) { // Article 226 High Court Writ
         res.limitation_compliant = true;
         res.limitation_days_remaining = 999;
-        res.primary_statutory_citation = "Constitution of India: Article 226 & 300A read with RFCTLARR Act 2013 Section 38";
-        res.primary_grounds_summary = "Constitutional writ seeking interim injunction against physical dispossession without statutory compensation escrow deposit.";
-    } else { // Section 76 Apportionment Reference
+        res.primary_statutory_citation = "Constitution of India: Articles 226 & 300A [Drafting aid - review with advocate]";
+        res.primary_grounds_summary = "Constitutional writ reference regarding dispossession prior to statutory deposit.";
+    } else if (in.template_type == 5) { // NH Act 1956 Section 3C Objection (21 days!)
+        constexpr int LIMITATION_DAYS = 21;
+        res.limitation_days_remaining = LIMITATION_DAYS - in.days_since_notification;
+        res.limitation_compliant = (res.limitation_days_remaining >= 0);
+        if (!res.limitation_compliant) score -= 35.0;
+        res.primary_statutory_citation = "National Highways Act, 1956: Section 3C(1) [Drafting aid - review with DLSA/counsel]";
+        res.primary_grounds_summary = "Objection to Section 3A highway acquisition notification (strict 21-day window before CALA).";
+    } else if (in.template_type == 6) { // NH Act 1956 Section 3G(5) Arbitration
+        constexpr int LIMITATION_DAYS = 1095; // Limitation Act Art 137 (3 yrs) - verify case-specific rule
+        res.limitation_days_remaining = LIMITATION_DAYS - in.days_since_award;
+        res.limitation_compliant = (res.limitation_days_remaining >= 0);
+        if (!res.limitation_compliant) score -= 35.0;
+        res.primary_statutory_citation = "National Highways Act, 1956: Section 3G(5) r/w Arbitration & Conciliation Act, 1996";
+        res.primary_grounds_summary = "Compensation enhancement claim before Central Government-appointed Arbitrator (not LARRA).";
+    } else if (in.template_type == 7) { // NH Act 1956 Section 3H(3)/(4) Escrow/Apportionment
         res.limitation_compliant = true;
         res.limitation_days_remaining = 999;
-        res.primary_statutory_citation = "RFCTLARR Act, 2013: Section 76 & Section 77(2)";
-        res.primary_grounds_summary = "Reference to Principal Civil Court on co-sharer title dispute and apportionment of awarded compensation.";
+        res.primary_statutory_citation = "National Highways Act, 1956: Section 3H(3) & (4) [Drafting aid - review with DLSA/counsel]";
+        res.primary_grounds_summary = "Dispute over entitlement/apportionment of deposited compensation before Principal Civil Court.";
+    } else { // RFCTLARR Section 76 Apportionment Reference
+        res.limitation_compliant = true;
+        res.limitation_days_remaining = 999;
+        res.primary_statutory_citation = "RFCTLARR Act, 2013: Section 76 & Section 77(2) [Drafting aid - review with DLSA/counsel]";
+        res.primary_grounds_summary = "Reference to Principal Civil Court on co-sharer title dispute and apportionment.";
     }
 
-    // 2. Solatium Integrity Check (Section 30(1) mandates exactly 100%)
+    // 2. Solatium Integrity Check (100% mandated by RFCTLARR First Schedule / extended to NH Act since 01.01.2015)
     if (in.awarded_solatium_percent < 99.99) {
         res.solatium_compliant = false;
         res.solatium_deficit_percent = 100.0 - in.awarded_solatium_percent;
@@ -56,7 +69,7 @@ LegalComplianceResult NyayaBotEngine::audit_legal_compliance(const LegalComplian
         res.solatium_deficit_percent = 0.0;
     }
 
-    // 3. Statutory Interest Check (Section 30(3) mandates 12% p.a.)
+    // 3. Statutory Additional Amount Check (12% p.a. on market value of land)
     if (in.awarded_interest_percent < 11.99) {
         res.interest_compliant = false;
         res.interest_deficit_percent = 12.0 - in.awarded_interest_percent;
@@ -66,19 +79,18 @@ LegalComplianceResult NyayaBotEngine::audit_legal_compliance(const LegalComplian
         res.interest_deficit_percent = 0.0;
     }
 
-    // 4. Section 10 Multi-Crop Irrigated Agricultural Land Bar
-    if (in.is_multi_crop_irrigated) {
+    // 4. Section 10 Multi-Crop Bar (RFCTLARR Act only; exempted in certain NH Act projects)
+    if (in.is_multi_crop_irrigated && in.template_type != 5 && in.template_type != 6 && in.template_type != 7) {
         res.sec10_multi_crop_bar_active = true;
     }
 
-    // 5. Section 38 Mandatory Compensation Deposit Check
+    // 5. Section 38 / NH Act 3H(1) Mandatory Compensation Deposit Check
     if (!in.compensation_fully_deposited) {
         res.sec38_possession_embargo_active = true;
     }
 
     res.statutory_compliance_score = std::max(0.0, score);
 
-    // Cryptographic audit proof
     std::stringstream ss;
     ss << in.template_type << "|"
        << in.days_since_notification << "|"
@@ -90,7 +102,6 @@ LegalComplianceResult NyayaBotEngine::audit_legal_compliance(const LegalComplian
        << std::fixed << std::setprecision(1) << res.statutory_compliance_score;
 
     res.audit_digest = utils::SHA256::hash_string(ss.str());
-
     return res;
 }
 

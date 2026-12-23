@@ -1,0 +1,50 @@
+name: DHARTI CI
+
+on:
+  push:
+    branches: [main, "feat/**", "fix/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  cpp-core:
+    name: C++17 Core Build & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y g++ make
+      - name: Build native library, CLI, and test runner
+        run: make clean && make all
+      - name: Run C++ deterministic tests
+        run: make test
+
+  backend-api:
+    name: FastAPI Backend & Security Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install system deps and Python packages
+        run: |
+          sudo apt-get update && sudo apt-get install -y g++ make libgeos-dev
+          pip install -r requirements.txt pytest
+      - name: Compile C++ shared library for backend bridge
+        run: make all
+      - name: Run pytest suite
+        run: python -m pytest tests/python -v
+
+  frontend-checks:
+    name: Frontend JS Integrity Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run JS syntax & integrity tests
+        run: |
+          node tests/js/verify_runtime_integrity.js
+          node tests/js/test_officer_workflow_ingestion.js

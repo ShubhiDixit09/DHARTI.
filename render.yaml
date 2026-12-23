@@ -4,17 +4,28 @@ services:
     runtime: docker
     dockerfilePath: ./Dockerfile
     dockerContext: .
+    region: singapore
     healthCheckPath: /api/health
     envVars:
       - key: PORT
         value: 8080
-      - key: FRONTEND_ORIGIN
+      - key: ENV_MODE
+        value: production
+      - key: DATA_RESIDENCY_REGION
+        value: ap-south-1
+      - key: FRONTEND_ORIGINS
         sync: false
       - key: DATABASE_URL
         sync: false
-      - key: NEON_DATABASE_URL
+      - key: DHARTI_SESSION_SECRET
+        generateValue: true
+      - key: VAULT_BACKEND
+        value: local
+      - key: S3_BUCKET
         sync: false
+      - key: S3_REGION
+        value: ap-south-1
       - key: GDRIVE_WEBHOOK_URL
         sync: false
-      - key: GDRIVE_VAULT_FOLDER_ID
+      - key: DHARTI_VAULT_SECRET
         sync: false

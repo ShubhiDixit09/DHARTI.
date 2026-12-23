@@ -7,14 +7,17 @@ namespace dharti {
 namespace services {
 
 enum class LegalTemplateType {
-    SEC15_OBJECTION = 1,
-    SEC64_ENHANCEMENT = 2,
-    ART226_WRIT_STAY = 3,
-    SEC76_APPORTIONMENT = 4
+    SEC15_OBJECTION = 1,       // RFCTLARR 2013 Section 15 (60 days)
+    SEC64_ENHANCEMENT = 2,     // RFCTLARR 2013 Section 64 (42 days / 6 weeks to LARRA)
+    ART226_WRIT_STAY = 3,      // Constitution Art 226/300A writ
+    SEC76_APPORTIONMENT = 4,   // RFCTLARR 2013 Section 76/77(2) civil reference
+    NH_SEC3C_OBJECTION = 5,    // NH Act 1956 Section 3C (21 days)
+    NH_SEC3G5_ARBITRATION = 6, // NH Act 1956 Section 3G(5) arbitration
+    NH_SEC3H_DEPOSIT_DISPUTE = 7 // NH Act 1956 Section 3H(3)/(4) deposit/apportionment
 };
 
 struct LegalComplianceInput {
-    int template_type{1}; // 1 to 4
+    int template_type{1}; // 1 to 7
     int days_since_notification{0};
     int days_since_award{0};
     double circle_rate{0.0};

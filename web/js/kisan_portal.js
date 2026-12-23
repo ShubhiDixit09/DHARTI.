@@ -305,22 +305,34 @@ class KisanPortalManager {
     }
 
     if (!data) {
-      data = {
-        survey: surveyNo,
-        ulpin: "29010041899999",
-        khatedar: "Recorded Landowner / Khatedar",
-        village: "Corridor Jurisdiction",
-        stageHindi: "सर्वेक्षण एवं सत्यापन जारी (Under Verification)",
-        stageStatus: "warning",
-        totalAreaSqm: 18000,
-        acquiredAreaSqm: 6000,
-        residualAreaSqm: 12000,
-        awardAmountCr: 3.50,
-        paymentStatus: "Awaiting Verification",
-        paymentClass: "text-warning",
-        courtStay: false,
-        kccEligible: true
+      const setTxt = (id, txt) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = txt;
       };
+      setTxt("kisan-res-survey-title", `Survey No. ${surveyNo} (Not Found)`);
+      setTxt("kisan-res-ulpin", "Not in active dataset");
+      setTxt("kisan-res-khatedar", "No matching record found");
+      setTxt("kisan-res-village", "Verify survey number or switch active corridor");
+      setTxt("kisan-res-stage", "No record found (synthetic fabrication disabled)");
+      setTxt("kisan-res-total-area", "-");
+      setTxt("kisan-res-acq-area", "-");
+      setTxt("kisan-res-residual-area", "-");
+      setTxt("kisan-res-award-amount", "-");
+      const payEl = document.getElementById("kisan-res-payment-status");
+      if (payEl) {
+        payEl.textContent = "Not Found";
+        payEl.className = "kisan-badge text-warning";
+      }
+      const kccEl = document.getElementById("kisan-res-kcc-badge");
+      if (kccEl) {
+        kccEl.textContent = "No verified parcel record available for KCC eligibility check.";
+        kccEl.className = "kisan-cert-badge-warning";
+      }
+      const stayBox = document.getElementById("kisan-res-stay-alert");
+      if (stayBox) stayBox.style.display = "none";
+      const seal = document.getElementById("kisan-res-cxx-seal");
+      if (seal) seal.textContent = "";
+      return;
     }
 
     const setTxt = (id, txt) => {
@@ -366,7 +378,7 @@ class KisanPortalManager {
 
   async evaluateWithCxxEngine(data) {
     try {
-      const resp = await fetch("/api/kisan/evaluate", {
+      const resp = await fetch((window.DHARTI_API_URL || "") + "/api/kisan/evaluate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -404,8 +416,9 @@ class KisanPortalManager {
           if (badgeParent) badgeParent.appendChild(cxxAuditEl);
         }
         if (cxxAuditEl) {
-          const lat = cxx.latency_microseconds ? `${cxx.latency_microseconds} μs` : "0.04 ms";
-          cxxAuditEl.innerHTML = `<span>⚙ <strong>Pure C++17 Kisan Engine:</strong> Urgency ${cxx.grievance_urgency_score}/100 • Latency: ${lat}</span><span style="font-family: monospace;">SHA-256: ${cxx.audit_digest ? cxx.audit_digest.substring(0, 16) : 'VERIFIED'}...</span>`;
+          const engineLabel = cxx.cxx_native ? "C++17 Native Engine" : "Verified Backend Engine (v2)";
+          const lat = typeof cxx.latency_microseconds === "number" ? `${cxx.latency_microseconds} µs` : "N/A";
+          cxxAuditEl.innerHTML = `<span><strong>${engineLabel}:</strong> Urgency ${cxx.grievance_urgency_score}/100 | Latency: ${lat}</span><span style="font-family: monospace;">SHA-256: ${cxx.audit_digest ? cxx.audit_digest.substring(0, 16) : 'N/A'}...</span>`;
         }
       }
     } catch (err) {

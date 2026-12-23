@@ -10,6 +10,26 @@
 #include "dharti/services/corridor_risk_engine.hpp"
 #include <cstring>
 #include <algorithm>
+#include <chrono>
+#include <ctime>
+#include <iomanip>
+#include <sstream>
+
+namespace {
+std::string current_utc_iso() {
+    auto now = std::chrono::system_clock::now();
+    std::time_t t = std::chrono::system_clock::to_time_t(now);
+    struct tm tm_buf;
+#if defined(_WIN32) || defined(_WIN64)
+    gmtime_s(&tm_buf, &t);
+#else
+    gmtime_r(&t, &tm_buf);
+#endif
+    std::stringstream ss;
+    ss << std::put_time(&tm_buf, "%Y-%m-%dT%H:%M:%SZ");
+    return ss.str();
+}
+} // namespace
 
 extern "C" {
 
@@ -191,7 +211,9 @@ DHARTI_EXPORT int audit_proposal_scrutiny_native(
         dharti::services::GateRecord g;
         g.gate_index = i;
         if (i < input->gate_to_advance) {
-            if ((input->prior_gates_approved & (1 << (i - 1))) != 0 || input->prior_gates_approved >= (input->gate_to_advance - 1)) {
+            // Strict bitmask verification: bit (i - 1) must be explicitly set for Gate i.
+            // Removes earlier bug where integer comparison falsely approved skipped gates.
+            if ((input->prior_gates_approved & (1 << (i - 1))) != 0) {
                 g.status = dharti::services::GateStatus::APPROVED;
             } else {
                 g.status = dharti::services::GateStatus::PENDING;
@@ -212,7 +234,7 @@ DHARTI_EXPORT int audit_proposal_scrutiny_native(
     action.remarks = input->remarks ? input->remarks : "Statutory Scrutiny Clear";
     action.approve = (input->approve != 0);
 
-    auto res = dharti::services::ProposalEngine::advance_gate(prop, action, "2026-09-28T23:45:00Z");
+    auto res = dharti::services::ProposalEngine::advance_gate(prop, action, current_utc_iso());
 
     out_result->success = res.success ? 1 : 0;
     out_result->error_code = res.error_code;
@@ -387,6 +409,10 @@ DHARTI_EXPORT int evaluate_corridor_risk_native(
     out_result->audit_digest[sizeof(out_result->audit_digest) - 1] = '\0';
 
     return 0;
+}
+
+DHARTI_EXPORT int dharti_core_abi_version(void) {
+    return 2;
 }
 
 } // extern "C"

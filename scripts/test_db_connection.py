@@ -38,19 +38,21 @@ if not db_url:
 print("=" * 80)
 print("   DHARTI: Neon Serverless PostgreSQL Connection Test")
 print("=" * 80)
-print(f"Target Host: {os.getenv('PGHOST', 'ep-frosty-butterfly-ax2quyii-pooler.c-4.us-east-2.aws.neon.tech')}")
-print(f"Database:    {os.getenv('PGDATABASE', 'neondb')}")
-print(f"User:        {os.getenv('PGUSER', 'neondb_owner')}")
+print(f"Target Host: {os.getenv('PGHOST', '(parsed from DATABASE_URL)')}")
+print(f"Database:    {os.getenv('PGDATABASE', '(parsed from DATABASE_URL)')}")
+print(f"User:        {os.getenv('PGUSER', '(parsed from DATABASE_URL)')}")
 print(f"SSL Mode:    {os.getenv('PGSSLMODE', 'require')}")
 print("-" * 80)
 
 try:
-    import psycopg2
-    from psycopg2 import sql
+    try:
+        import psycopg as pg_driver
+    except ImportError:
+        import psycopg2 as pg_driver
 
-    print("[1/3] Initiating TLS/SSL connection to Neon PostgreSQL endpoint...")
+    print("[1/3] Initiating TLS/SSL connection to PostgreSQL endpoint...")
     t0 = time.perf_counter()
-    conn = psycopg2.connect(db_url)
+    conn = pg_driver.connect(db_url)
     latency_ms = (time.perf_counter() - t0) * 1000
     print(f"[SUCCESS] Connected successfully in {latency_ms:.2f} ms!")
 

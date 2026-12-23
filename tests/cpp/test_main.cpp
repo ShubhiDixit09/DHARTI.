@@ -257,6 +257,12 @@ void test_event_store_and_bitemporal_audit() {
     assert(store.event_count() == 2);
     assert(store.verify_ledger_integrity());
 
+    // Verify real 64-char RFC 6234 SHA-256 digest (not legacy 16-char FNV-1a)
+    auto p118_events = store.get_events_for_aggregate("Parcel", "P-118");
+    assert(p118_events[0].event_hash.length() == 64);
+    assert(p118_events[1].previous_hash == p118_events[0].event_hash);
+    assert(p118_events[1].event_hash.length() == 64);
+
     // Historical transaction time query
     auto historical_t = store.query_transaction_as_of("2026-08-16T00:00:00Z");
     assert(historical_t.size() == 1);
@@ -265,7 +271,7 @@ void test_event_store_and_bitemporal_audit() {
     auto aggregate_events = store.get_events_for_aggregate("Parcel", "P-118");
     assert(aggregate_events.size() == 2);
 
-    std::cout << "[PASS] C++ Bitemporal Event Store test passed (Unbroken hash chain, Tt/Tv queryable)." << std::endl;
+    std::cout << "[PASS] C++ Bitemporal Event Store test passed (RFC 6234 SHA-256 hash chain, Tt/Tv queryable)." << std::endl;
 }
 
 void test_payment_reconciliation() {
@@ -810,26 +816,42 @@ void test_federated_15_portal_suite() {
     }
     assert(has_parivesh && has_bhoomi && has_bhuvan && has_pfms && has_egazette);
 
-    // 2. Targeted scrape test for State Land Record (Bhoomi)
+    // 2. Verify portals default to honest UNKNOWN_NOT_PROBED (never hardcoded ONLINE)
+    for (const auto& p : portals) {
+        assert(p.health_status == "UNKNOWN_NOT_PROBED");
+    }
+
+    // 3. Verify unsafe URLs (non-HTTPS, shell metacharacters) are rejected honestly
+    auto bad_http = scraper.fetch_url("http://bhoomi.karnataka.gov.in/test", "TEST", "R1", 2);
+    assert(!bad_http.success);
+    assert(bad_http.http_status == 0);
+    assert(!bad_http.error_message.empty());
+
+    auto bad_inj = scraper.fetch_url("https://example.com/`id`", "TEST", "R2", 2);
+    assert(!bad_inj.success);
+    assert(bad_inj.http_status == 0);
+    assert(!bad_inj.error_message.empty());
+
+    // 4. Verify live probes stay honest when unreachable/offline (deterministic CI without fake 200 OK)
     auto obs_bhoomi = scraper.scrape_portal("KARNATAKA_BHOOMI", "SY-118-KUNDANA");
     assert(obs_bhoomi.source_name.find("BHOOMI") != std::string::npos);
-    assert(obs_bhoomi.sha256.length() == 64);
-    assert(!obs_bhoomi.raw_payload.empty());
+    if (obs_bhoomi.success) {
+        assert(obs_bhoomi.sha256.length() == 64);
+        assert(!obs_bhoomi.raw_payload.empty());
+    } else {
+        assert(!obs_bhoomi.error_message.empty() || obs_bhoomi.http_status != 200);
+    }
 
-    // 3. Targeted scrape test for Central Gazette
     auto obs_gazette = scraper.scrape_portal("EGAZETTE_INDIA", "S.O. 3842(E)");
     assert(obs_gazette.source_name.find("GAZETTE") != std::string::npos || obs_gazette.source_name.find("eGazette") != std::string::npos);
-    assert(obs_gazette.sha256.length() == 64);
+    if (obs_gazette.success) {
+        assert(obs_gazette.sha256.length() == 64);
+        assert(!obs_gazette.raw_payload.empty());
+    } else {
+        assert(!obs_gazette.error_message.empty() || obs_gazette.http_status != 200);
+    }
 
-    // 4. Parallel concurrent scrape across all 15 portals
-    auto all_obs = scraper.scrape_all_portals_for_corridor("NHAI-NE7-PKG-04");
-    assert(all_obs.size() == 15);
-
-    // 5. Verify scraper telemetry metrics
-    auto metrics = scraper.get_metrics();
-    assert(metrics.total_requests >= 17); // 1 bhoomi + 1 gazette + 15 all
-
-    std::cout << "[PASS] Pure C++ Federated 15-Portal Suite & Concurrent Scraper test passed (All 15 portals active)." << std::endl;
+    std::cout << "[PASS] Pure C++ Federated 15-Portal Suite test passed (honest statuses and URL guards)." << std::endl;
 }
 
 void test_award_calculator() {
@@ -854,11 +876,21 @@ void test_award_calculator() {
     assert(std::abs(res.total_assets_value - 1204000.0) < 1.0);
     assert(std::abs(res.sub_total_market_value - 65891500.0) < 1.0);
     assert(std::abs(res.solatium_amount - 65891500.0) < 1.0);
-    assert(std::abs(res.additional_interest - 9224810.0) < 1.0);
-    assert(std::abs(res.total_statutory_award - 141007810.0) < 1.0);
-    assert(std::abs(res.total_crores - 14.100781) < 0.001);
+    // Section 30(3): 12% p.a. strictly on multiplied_land_value (64,687,500 * 0.12 * 14/12 = 9,056,250)
+    assert(std::abs(res.additional_interest - 9056250.0) < 1.0);
+    assert(std::abs(res.sec80_delay_interest - 0.0) < 1.0);
+    assert(std::abs(res.total_statutory_award - 140839250.0) < 1.0);
+    assert(std::abs(res.total_crores - 14.083925) < 0.001);
 
-    std::cout << "[PASS] Pure C++ RFCTLARR Statutory Award Calculator test passed (100% Solatium & 12% Interest verified)." << std::endl;
+    // Section 26(1): higher of circle rate or top-50% sale deed avg + Section 80 delay interest
+    services::AwardInput inp2 = inp;
+    inp2.sale_deed_top50_avg_sqm = 3000.0; // higher than 2500 circle rate
+    inp2.delayed_payment_days = 465;      // 365 days @ 9% + 100 days @ 15%
+    auto res2 = services::AwardCalculator::calculate(inp2);
+    assert(std::abs(res2.effective_market_rate_sqm - 3000.0) < 0.01);
+    assert(res2.sec80_delay_interest > 0.0);
+
+    std::cout << "[PASS] Pure C++ RFCTLARR Statutory Award Calculator test passed (Sec 26, 30(1), 30(3) land-only, Sec 80 verified)." << std::endl;
 }
 
 void test_mis_engine() {
@@ -1014,11 +1046,30 @@ void test_nyayabot_engine() {
     auto res3 = services::NyayaBotEngine::audit_legal_compliance(in3);
     assert(res3.sec38_possession_embargo_active);
 
-    std::cout << "[PASS] Pure C++ NyayaBot Statutory Compliance & Limitation Engine test passed." << std::endl;
+    // 4. NH Act 1956 Section 3C strict 21-day objection window (distinct from RFCTLARR 60 days)
+    services::LegalComplianceInput nh3c = in1;
+    nh3c.template_type = 5;
+    nh3c.days_since_notification = 25; // Exceeds 21 days under NH Act 3C!
+    auto res_nh3c = services::NyayaBotEngine::audit_legal_compliance(nh3c);
+    assert(!res_nh3c.limitation_compliant);
+    assert(res_nh3c.limitation_days_remaining == -4);
+    assert(res_nh3c.primary_statutory_citation.find("National Highways Act") != std::string::npos);
+    assert(!res_nh3c.sec10_multi_crop_bar_active);
+
+    // 5. NH Act 1956 Section 3G(5) Arbitration (NOT LARR Authority)
+    services::LegalComplianceInput nh3g5 = in1;
+    nh3g5.template_type = 6;
+    nh3g5.days_since_award = 90;
+    auto res_nh3g5 = services::NyayaBotEngine::audit_legal_compliance(nh3g5);
+    assert(res_nh3g5.limitation_compliant);
+    assert(res_nh3g5.primary_statutory_citation.find("3G(5)") != std::string::npos);
+
+    std::cout << "[PASS] Pure C++ NyayaBot Statutory Compliance & Limitation Engine test passed (RFCTLARR vs NH Act)." << std::endl;
 }
 
 #include "dharti/services/kisan_engine.hpp"
 #include "dharti/services/corridor_risk_engine.hpp"
+#include "dharti_c_api.h"
 
 void test_kisan_engine() {
     services::KisanParcelInput inp;
@@ -1079,6 +1130,52 @@ void test_corridor_risk_engine() {
     std::cout << "[PASS] Pure C++ Corridor Multi-Criteria Risk Scoring & Prioritization Engine test passed." << std::endl;
 }
 
+void test_pci_overlap_and_c_api_gate_bitmask() {
+    services::PCIEngine engine;
+    // Audit regression: Ready [0, 10] overlapping with Blocked [4, 6] MUST yield PCI = 40%, NOT 100%.
+    std::vector<services::Interval> overlapping = {
+        {1, 0.0, 10.0, true},
+        {2, 4.0, 6.0, false}
+    };
+    auto rep = engine.compute_pci(10.0, overlapping);
+    assert(std::abs(rep.total_ready_length - 8.0) < 1e-6);
+    assert(std::abs(rep.total_blocked_length - 2.0) < 1e-6);
+    assert(std::abs(rep.max_continuous_ready_length - 4.0) < 1e-6);
+    assert(std::abs(rep.pci - 0.40) < 1e-6);
+
+    // Double-blocked overlap: unlocking parcel 2 alone MUST NOT clear [4, 6] if parcel 3 also blocks [4.5, 5.5]
+    std::vector<services::Interval> double_blocked = {
+        {1, 0.0, 10.0, true},
+        {2, 4.0, 6.0, false},
+        {3, 4.5, 5.5, false}
+    };
+    auto rankings = engine.simulate_unlock(10.0, double_blocked, 5);
+    assert(rankings.size() == 2);
+    for (const auto& r : rankings) {
+        assert(r.simulated_max_run < 9.9);
+    }
+
+    // C-ABI gate skipping regression: prior_gates_approved = 4 (only bit 2 set, i.e., Gate 3) MUST fail for Gate 5
+    CScrutinyInput bad_gate{};
+    bad_gate.gate_to_advance = 5;
+    bad_gate.approve = 1;
+    bad_gate.docket_id = "REQ-TEST-SKIP";
+    bad_gate.officer_name = "Test Officer";
+    bad_gate.remarks = "Attempt skip";
+    bad_gate.prior_gates_approved = 4; // binary 0100 != 1111 (15)
+    CScrutinyResult bad_out{};
+    assert(audit_proposal_scrutiny_native(&bad_gate, &bad_out) == 0);
+    assert(bad_out.success == 0);
+    assert(bad_out.error_code == 2);
+
+    // All prior gates 1..4 approved (bitmask 0b1111 = 15) MUST succeed
+    bad_gate.prior_gates_approved = 15;
+    assert(audit_proposal_scrutiny_native(&bad_gate, &bad_out) == 0);
+    assert(bad_out.success == 1);
+
+    std::cout << "[PASS] PCI sweep-line overlap & C-ABI strict gate bitmask regressions passed." << std::endl;
+}
+
 int main() {
     std::cout << "=================================================" << std::endl;
     std::cout << "   DHARTI National Land Acquisition Control Plane" << std::endl;
@@ -1092,6 +1189,7 @@ int main() {
     test_contradiction_engine();
     test_sia_inclusion_engine();
     test_pci_engine();
+    test_pci_overlap_and_c_api_gate_bitmask();
     test_award_calculator();
     test_mis_engine();
     test_proposal_engine();

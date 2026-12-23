@@ -233,9 +233,9 @@ class AwardCalculatorManager {
     // 5. 100% Compulsory Solatium (Sec 30(1))
     const solatium = subTotal * 1.0;
 
-    // 6. 12% per annum Additional Interest (Sec 30(3))
+    // 6. 12% per annum Additional Amount (Sec 30(3) applies strictly to market value of land, excl. assets)
     const annualInterestRate = 0.12;
-    const interest = subTotal * annualInterestRate * (interestMonths / 12.0);
+    const interest = multipliedLandValue * annualInterestRate * (interestMonths / 12.0);
 
     // 7. Total Statutory Award
     const totalAward = subTotal + solatium + interest;
@@ -273,21 +273,21 @@ class AwardCalculatorManager {
       interestMonths: this.currentParcel.interestMonths
     };
 
-    fetch("/api/award/calculate", {
+    fetch((window.DHARTI_API_URL || "") + "/api/award/calculate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
     })
       .then(r => r.ok ? r.json() : null)
-      .then(cxxRes => {
-        if (cxxRes && cxxRes.cxx_native) {
-          this.renderOutputs(cxxRes, true, cxxRes.latency_microseconds);
+      .then(apiRes => {
+        if (apiRes && typeof apiRes.totalAward === "number") {
+          this.renderOutputs(apiRes, Boolean(apiRes.cxx_native), apiRes.latency_microseconds || 0, true);
         }
       })
       .catch(() => {});
   }
 
-  renderOutputs(res, isCxxNative = false, latencyUs = 0) {
+  renderOutputs(res, isCxxNative = false, latencyUs = 0, fromBackend = false) {
     const fmt = (num) => "₹ " + num.toLocaleString("en-IN", { maximumFractionDigits: 0 });
     const fmtCr = (num) => "₹ " + (num / 1e7).toFixed(2) + " Cr";
 
@@ -309,9 +309,11 @@ class AwardCalculatorManager {
     const factorPill = document.getElementById("calc-out-factor-pill");
     if (factorPill) {
       if (isCxxNative) {
-        factorPill.textContent = `${this.currentParcel.ruralFactor}x Multiplier (C++17 Engine: ${latencyUs} µs)`;
+        factorPill.textContent = `${this.currentParcel.ruralFactor}x Multiplier (C++17 Native: ${latencyUs} µs)`;
+      } else if (fromBackend) {
+        factorPill.textContent = `${this.currentParcel.ruralFactor}x Multiplier (Verified Backend v2)`;
       } else {
-        factorPill.textContent = `${this.currentParcel.ruralFactor}x Multiplier`;
+        factorPill.textContent = `${this.currentParcel.ruralFactor}x Multiplier (Local Calculation)`;
       }
     }
   }

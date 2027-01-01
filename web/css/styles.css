@@ -11115,3 +11115,9 @@ body.map-fullscreen-active .panel-card.map-card-expanded-fullscreen {
 .risk-HIGH { background: #fee2e2; color: #991b1b; }
 .risk-MEDIUM { background: #fef3c7; color: #92400e; }
 .risk-LOW { background: #dcfce7; color: #166534; }
+
+.nyaya-row { background: #ffffff; border: 1.5px solid #cbd5e1; border-radius: 6px; padding: 10px 14px; margin-bottom: 8px; font-size: 0.78rem; color: #334155; }
+.nyaya-row b { color: #002147; }
+.nyaya-ok { border-left: 4px solid #16a34a; }
+.nyaya-problem { border-left: 4px solid #dc2626; }
+.nyaya-hand { border-left: 4px solid #d97706; }

@@ -2407,12 +2407,51 @@ class NicciAssistant {
     this.appendUserMessage(text);
     this.inputEl.value = '';
     const typingId = this.showTypingIndicator();
-    setTimeout(() => {
+    this.askServer(text).then(reply => {
       this.removeTypingIndicator(typingId);
+      // The prepared answers describe the example corridor, so they never stand in for a real project.
+      const prepared = window.explanatoryEngine ? window.explanatoryEngine.explain(text, null) : null;
+      const unmatched = !prepared || ['GENERAL_INQUIRY', 'CORRIDOR_OVERVIEW'].includes(prepared.category);
+      if (reply && (reply.answered || window.dataStore.isLive || unmatched)) {
+        this.appendServerReply(reply);
+        return;
+      }
       const currentProj = window.projectTracker ? window.projectTracker.currentProject : null;
       const explanation = window.explanatoryEngine ? window.explanatoryEngine.explain(text, currentProj) : null;
       this.appendBotResponse(explanation, text, currentProj);
-    }, 600);
+    });
+  }
+
+  /** The server's answer, or null when it cannot be reached. */
+  async askServer(text) {
+    try {
+      const project_id = window.dataStore.isLive ? window.caseWorkspace.projectId : null;
+      const body = await window.caseWorkspace.request("/api/assistant/ask", { json: { text: text.slice(0, 500), project_id } });
+      const aboutRecords = /\d\/\d|GRV-|survey|khasra|सर्वे|खसरा/i.test(text);
+      return { ...body, answered: body.found || body.needs_login || aboutRecords };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  appendServerReply({ reply, found, general }) {
+    const [tag, source] = found && !general ? ['PROJECT RECORDS', 'From the database'] : ['GUIDANCE', 'General information'];
+    const row = document.createElement('div');
+    row.className = 'nicci-msg-row nicci-bot-row';
+    row.innerHTML = `
+      <div class="nicci-msg-bubble">
+        <div class="nicci-bubble-header">
+          <span class="nicci-cat-tag">${tag}</span>
+          <span class="nicci-verified-tag">${source}</span>
+        </div>
+        <div class="nicci-msg-text">${this.escapeHtml(reply).replace(/\n/g, '<br>')}</div>
+        <div class="nicci-msg-time">${this.getCurrentTimestamp()}</div>
+      </div>
+      <img src="assets/nicci_avatar.jpg" alt="NICCI" class="nicci-bubble-avatar">
+    `;
+    this.messagesEl.appendChild(row);
+    this.scrollToBottom();
+    if (this.ttsEnabled) this.speak(reply);
   }
 
   appendUserMessage(text) {
@@ -2556,7 +2595,7 @@ class NicciAssistant {
       <div class="nicci-msg-bubble">
         <div class="nicci-bubble-header">
           <span class="nicci-cat-tag">${localized.category_tag || resp.category || 'GOVERNMENT_VERDICT'}</span>
-          <span class="nicci-verified-tag">${localized.verified_tag || '✓ Tamper-Proof'}</span>
+          <span class="nicci-verified-tag">Example, not live data</span>
         </div>
         <div class="nicci-msg-title">${localized.title || resp.title || 'Statutory Assessment'}</div>
         <div class="nicci-msg-text">${localized.direct_answer || resp.direct_answer}</div>

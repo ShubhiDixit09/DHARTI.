@@ -9,6 +9,7 @@ Every iteration that introduces, modifies, or removes functions, models, or arch
 ## Release & Iteration Catalog
 
 | Version | Date | Title / Milestone | Key Highlights |
+| **[v0.39.0](v0.39.0_real_drafts_villages_and_android.md)** | 2027-01-01 | Drafts from Records, Village Codes & Android | (1) NyayaBot and NICCI use the project's records; (2) Village codes and an upload screen for the official lists; (3) Android app talks to the server and is checked on an emulator; (4) Web app opens without signal |
 | **[v0.38.0](v0.38.0_forecast_assistant_and_places.md)** | 2027-01-01 | Delay Forecast, Assistant & District Codes | (1) Delay forecast and early alerts for each case; (2) Assistant answers from the database, with a WhatsApp webhook; (3) Official district codes; (4) Role banner and money flow on real data |
 | **[v0.37.0](v0.37.0_grievances_field_surveys_and_load.md)** | 2027-01-01 | Grievances, Field Surveys & Load | (1) Landowners file and track grievances; (2) Field surveys saved without signal and sent later; (3) Reports and charts from the database for a real case; (4) No freeze with many simultaneous users, faster large projects |
 | **[v0.36.0](v0.36.0_live_case_screens_and_alerts.md)** | 2027-01-01 | Live Case Screens & Automatic Alerts | (1) Case record window to import files and record each legal step; (2) Real project figures on the dashboard and map; (3) Automatic deadline scans; (4) Alerts that close, reopen and reach district officers by email |

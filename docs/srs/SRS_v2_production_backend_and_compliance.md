@@ -1,6 +1,6 @@
 # SRS v2.0 - Production Backend, Compliance & Multi-Sector Architecture (PS 26016)
 
-**Status:** Implemented, updated in v0.38.0
+**Status:** Implemented, updated in v0.39.0
 **Owner Department:** Department of Land Resources (DoLR), Ministry of Rural Development
 
 ## 1. Functional Requirements (PS 26016 Alignment)
@@ -23,6 +23,11 @@
 - **FR-PRED-01 (Delay Forecast):** For each open case the system forecasts the end of the stage and of the case, grades the delay risk with reasons, and raises an alert before a legal limit is likely to be missed. It states whether finished cases or department targets were used.
 - **FR-BOT-01 (Assistant):** Landowners get parcel and grievance status from the database on the website and, when configured, on WhatsApp. No names or bank details are given.
 - **FR-LGD-01 (District Codes):** With the Local Government Directory loaded, proposals must use a listed district and projects carry its codes.
+- **FR-LGD-02 (Village Codes):** Administrators upload the directory's village lists from the screen. A parcel gets a village code only when its sub-district and village name match exactly one place; otherwise the import says why.
+- **FR-DRAFT-01 (Petition Drafts):** NyayaBot drafts for a real parcel state only recorded facts and what the user typed, under the sections of the project's own Act. Everything else is left as a blank. Time limits are checked from the recorded dates.
+- **FR-BOT-02 (Project Questions):** The assistant answers project status for anyone, and blockers, delay risk and alerts for signed-in officers of the area. Prepared answers about the example corridor are marked as examples and never shown for a real project.
+- **FR-APP-01 (Android App):** The app carries the screens and sends every `/api/` request to the configured server at the same address. It asks for location only when a survey needs it. An emulator check runs on each pull request.
+- **NFR-OFFLINE-01 (Web App Without Signal):** A service worker opens the screens without signal after the first visit. It never stores answers from `/api/`.
 - **NFR-LOAD-01 (Simultaneous Requests):** Requests beyond the database connection limit wait up to 20 seconds, then get HTTP 503. They never block the others.
 - **FR-FIELD-01 (Offline Field Sync):** IndexedDB mobile queue with GPS capture, `client_uuid` idempotency keys, and server-side conflict detection.
 - **FR-AUDIT-01 (Append-Only Hash Chain):** Persistent DB `audit_log` chained with RFC 6234 SHA-256 digests and tamper verification endpoint (`/api/audit/verify`) for auditors, the ministry and administrators. A locked `audit_head` row orders simultaneous writers and exposes deleted entries; PostgreSQL triggers block changes.

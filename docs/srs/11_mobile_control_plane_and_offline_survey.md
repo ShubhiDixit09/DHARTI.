@@ -18,7 +18,7 @@ The mobile layer operates across two mutually compatible modes:
 
 ### FR-MOB-02: 100% Self-Contained Offline Standalone Execution
 - The compiled APK (`web/downloads/dharti.apk`) MUST bundle all HTML, CSS, JavaScript, GIS Leaflet engines, SVG emblems, avatars, and corridor data directly within the APK package (`assets/www/`).
-- The native container MUST NOT rely on any running external web server, local network connection, or internet connection to launch and run all operational modules.
+- The app MUST open without a connection. Records come from the DHARTI server under `/api/`, and the app MUST NOT answer those requests from its own files.
 - Assets inside the APK MUST be packaged using standard POSIX forward slashes (`/`) to ensure deterministic resolution across all Android Linux kernels.
 - The native WebViewClient MUST intercept virtual origin requests (`https://dharti.gov.in/*`) in-memory and stream them directly from APK `AssetManager`, eliminating all Cross-Origin Resource Sharing (CORS) restrictions on local `fetch()` calls.
 

@@ -54,7 +54,7 @@ from backend import alerts, assistant  # noqa: E402
 from backend.alerts import scan_statutory_alerts  # noqa: E402
 from backend.audit import verify_audit_chain  # noqa: E402
 from backend.config import settings  # noqa: E402
-from backend.db.models import Alert, AuditLogEntry, CitizenGrievance, LgdDistrict, NotificationQueue, Parcel, Payment, Proposal  # noqa: E402
+from backend.db.models import Alert, AuditLogEntry, Award, CitizenGrievance, LgdDistrict, LgdVillage, NotificationQueue, Parcel, Payment, Proposal, StatutoryNotification  # noqa: E402
 from backend.db.seed import seed_database  # noqa: E402
 from backend.db.session import REQUEST_CONNECTIONS, SessionLocal, engine, init_db  # noqa: E402
 from backend.forecast import forecast, stage_durations  # noqa: E402
@@ -1030,6 +1030,115 @@ def test_district_directory_checks_proposals(client: TestClient):
         with SessionLocal() as db:
             db.query(LgdDistrict).delete()
             db.commit()
+
+
+def test_village_directory_gives_parcels_their_codes(client: TestClient):
+    auth = _auth_header(_login(client, "admin@dharti.local", "TestAdmin#2026"))
+
+    def upload(kind, text):
+        return client.post(f"/api/places/{kind}/import", headers=auth, files={"file": ("v.csv", text)})
+
+    def codes(case):
+        listed = client.get(f"/api/projects/{case.project}/parcels", headers=auth).json()["parcels"]
+        return {p["survey_number"]: p["village_lgd_code"] for p in listed}
+
+    # The directory's own files have a title above the headings.
+    head = ("Villages of India\n\nDistrict Code,Sub-District Code,Sub-District Name (In English),"
+            "Village Code,Village Name (In English)\n")
+    rows = "999,1,Devanahalli,501,Kundana\n999,1,Devanahalli,502,Yerthiganahalli\n999,2,Hosakote,503,Kundana\n"
+    try:
+        assert upload("villages", head + rows).status_code == 422  # districts come first
+        assert upload("districts", "state_code,state_name,district_code,district_name\n29,Karnataka,999,Bengaluru Rural\n").status_code == 201
+        case = _Acquisition(client, "STATE_ACT")
+        records = "survey_number,area_sqm,taluk,village\nV1,10,Devanahalli,kundana\nV2,10,,Kundana\nV3,10,,Yerthiganahalli\nV4,10,Hosakote,Kundna\n"
+        _import(client, "ror-csv", records, case.project)
+        assert set(codes(case).values()) == {None}
+        loaded = upload("villages", head + rows)
+        assert loaded.status_code == 201 and loaded.json()["villages"] == 3
+        # V2 could be either Kundana, and V4 is misspelt: neither is guessed.
+        assert codes(case) == {"V1": 501, "V2": None, "V3": 502, "V4": None}
+        job = _import(client, "ror-csv", "survey_number,area_sqm,taluk,village\nV4,10,Hosakote,Kundana\nV5,10,Hosakote,Nowhere\n", case.project)
+        assert codes(case)["V4"] == 503 and "Nowhere" in str(job["errors"])
+        assert upload("villages", head + rows + "999,2,Hosakote,,Blank\n").status_code == 422
+        assert len(client.get("/api/places/villages?district_code=999").json()["villages"]) == 3
+    finally:
+        with SessionLocal() as db:
+            db.query(LgdVillage).delete()
+            db.query(LgdDistrict).delete()
+            db.commit()
+
+
+def test_drafts_use_recorded_facts_and_leave_the_rest_blank(client: TestClient):
+    case = _Acquisition(client, "RFCTLARR_2013")
+    _import(client, "ror-csv", f"survey_number,area_sqm,parcel_code,owners\nD1,1000,{case.project}-D1,Hidden Owner\n", case.project)
+    code = f"{case.project}-D1"
+
+    def draft(document, auth=None, **extra):
+        r = client.post("/api/drafts", json={"parcel_code": code, "document": document, **extra}, headers=auth or {})
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    def check(result, label):
+        return next(c for c in result["checks"] if c["label"] == label)
+
+    client.cookies.clear()
+    before = draft("OBJECTION")
+    assert "[number]" in before["text"] and check(before, "Time to object")["ok"] is None
+    assert check(draft("ENHANCEMENT"), "Award")["ok"] is False
+
+    with SessionLocal() as db:
+        parcel = db.query(Parcel).filter(Parcel.parcel_code == code).one()
+        now = datetime.now(timezone.utc)
+        db.add(StatutoryNotification(
+            project_id=case.project, statutory_act="RFCTLARR_2013", section_code="SEC11_PRELIM", notification_ref=f"N-{case.project}",
+            title="Gazette", published_at=now - timedelta(days=20), objection_deadline_at=now + timedelta(days=40)))
+        db.add(Award(
+            award_ref=f"A-{case.project}", project_id=case.project, parcel_id=parcel.id, statutory_act="RFCTLARR_2013",
+            base_land_value_inr=2_000_000, multiplied_land_value_inr=3_000_000, solatium_inr=3_000_000, total_award_inr=6_000_000,
+            declared_at=now - timedelta(days=50)))
+        db.commit()
+    client.cookies.clear()
+    now_open = draft("OBJECTION", petitioner="Asha Rao", grounds="My well would be lost.")
+    assert f"N-{case.project}" in now_open["text"] and "Asha Rao" in now_open["text"]
+    assert "40 day(s) left" in check(now_open, "Time to object")["detail"]
+    more = draft("ENHANCEMENT", claim_rate_sqm=2500)
+    assert "₹2,000 per sq. m" in more["text"] and "₹2,500 per sq. m" in more["text"] and "60,00,000" in more["text"]
+    assert check(more, "Time to apply, if you were present at the award")["ok"] is False  # 42 days have passed
+    assert check(more, "Time to apply, otherwise")["ok"] is True
+    for document in ("WRIT", "APPORTIONMENT", "RTI"):
+        assert "{" not in draft(document)["text"]
+    assert now_open["facts"]["owners"] == []  # no sign-in, no names
+    assert draft("RTI", case.auth)["facts"]["owners"] == ["Hidden Owner"]
+    assert client.post("/api/drafts", json={"parcel_code": "none", "document": "RTI"}).status_code == 404
+
+
+def test_assistant_answers_about_projects(client: TestClient):
+    case = _Acquisition(client, "NH_ACT_1956")
+    _import(client, "ror-csv", "survey_number,area_sqm,sanctioned_amount_inr\nQ1,1000,150000\n", case.project)
+
+    def ask(text, auth=None, **extra):
+        return client.post("/api/assistant/ask", json={"text": text, **extra}, headers=auth or {}).json()
+
+    client.cookies.clear()
+    public = ask(f"What is the status of {case.project}?")
+    assert public["project_id"] == case.project and "1,50,000" in public["reply"]
+    assert "Needed before" not in public["reply"] and "Delay risk" not in public["reply"]
+    assert ask("Which cases are at risk of delay?")["needs_login"] and ask("show alerts")["needs_login"]
+    officer = ask("Why is it stuck?", case.auth, project_id=case.project)
+    assert "Needed before the next stage" in officer["reply"] and "Delay risk" in officer["reply"]
+    assert "Open alerts" in ask("show alerts", case.auth)["reply"]
+    meaning = ask("What is solatium?", project_id=case.project)
+    assert meaning["general"] and "Section 30(1)" in meaning["reply"]  # not about the project
+    assert ask("hello")["found"] is False
+    gujarat = _auth_header(_login(client, "cala.bharuch@dharti.local", "TestDemo#2026"))
+    assert "Delay risk" not in ask(f"status of {case.project}", gujarat)["reply"]
+
+
+def test_installed_web_app_files_are_served(client: TestClient):
+    start = client.get("/manifest.json").json()["start_url"].lstrip(".")
+    assert client.get(start).status_code == 200
+    worker = client.get("/service-worker.js")
+    assert worker.status_code == 200 and "respondWith" in worker.text
 
 
 def test_seeded_paid_totals_match_payments(client: TestClient):

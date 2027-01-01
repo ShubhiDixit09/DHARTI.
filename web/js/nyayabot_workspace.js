@@ -4,18 +4,25 @@
  * should be reviewed by the District Legal Services Authority (DLSA) or qualified counsel.
  * 
  * Capabilities:
- * 1. ReAct-style Agent workflow (Thought -> Action -> Observation -> Pleading Synthesis)
- * 2. Automated generation of high-court standard legal documents:
+ * 1. Drafts for a real parcel come from the server (POST /api/drafts): recorded facts only, blanks for the rest
+ * 2. Example drafts on made-up parcels, marked as examples, for these documents:
  *    - Section 15(1) Objection Petition (RFCTLARR Act 2013)
  *    - Section 64 Reference Application for Enhancement of Compensation
  *    - Article 226 High Court Writ Petition & Stay Injunction Application
  *    - Section 76 Dispute Reference on Title & Co-Sharer Apportionment
  *    - Section 6(1) Right to Information (RTI) Application for SIA & CALA Records
  *    - Section 80 CPC Notice & CALA Stay Vacation Rejoinder
- * 3. Statutory Citation Verifier (100% legislative traceability across RFCTLARR & NH Act)
- * 4. Document Review & Compliance Analyzer (limitation periods, solatium integrity, affidavit check)
+ * 3. Sections of the Act that applies to the chosen project
+ * 4. Checks before filing (time limits from the recorded dates, unpaid amounts, blanks left)
  * 5. One-Click Copy, PDF Export, and CALA Grievance Desk synchronization
  */
+
+// The server's name for each template
+const NYAYA_DOCUMENTS = {
+  SEC15_OBJECTION: "OBJECTION", SEC64_ENHANCEMENT: "ENHANCEMENT", ART226_WRIT_STAY: "WRIT",
+  SEC76_APPORTIONMENT: "APPORTIONMENT", SEC6_RTI_APPLICATION: "RTI"
+};
+const NYAYA_EXAMPLE = "EXAMPLE ONLY. The names, dates and figures below are made up. Choose a project above to draft for real land.";
 
 class NyayaBotManager {
   constructor() {
@@ -23,9 +30,11 @@ class NyayaBotManager {
     this.currentTemplate = "SEC15_OBJECTION";
     this.currentParcelId = "p118";
     this.activeTab = "draft"; // 'draft' | 'research' | 'compliance'
-    this.isGenerating = false;
+    this.liveProjectId = ""; // empty while the example parcels are shown
+    this.liveDraft = null;
+    this.draftRequest = 0;
 
-    // Authoritative Corridor Parcel Presets
+    // Example parcels
     this.parcelsDb = {
       p118: {
         survey: "118/2A",
@@ -149,10 +158,124 @@ class NyayaBotManager {
     if (this.modal) {
       this.modal.classList.remove("hidden");
       this.modal.style.display = "flex";
-      this.renderDraft();
-      this.renderCitations();
-      this.runComplianceAudit();
+      this.refreshAll();
+      this.loadProjects();
     }
+  }
+
+  refreshAll() {
+    if (this.liveProjectId) {
+      this.requestDraft(0);
+      return;
+    }
+    this.renderDraft();
+    this.renderCitations();
+    this.runComplianceAudit();
+  }
+
+  /** Offers the real projects, and starts with the one open on the dashboard. */
+  async loadProjects() {
+    const select = document.getElementById("nyaya-project-select");
+    if (!select) return;
+    try {
+      const { projects } = await window.caseWorkspace.request("/api/projects");
+      select.innerHTML = `<option value="">Example parcels (not real)</option>` + projects.map(p =>
+        `<option value="${escapeHtml(p.project_id)}">${escapeHtml(p.project_name)}${p.is_synthetic ? " (example data)" : ""}</option>`).join("");
+    } catch (e) {
+      return; // no server: the examples stay available
+    }
+    const open = window.dataStore.isLive ? window.caseWorkspace.projectId : "";
+    const wanted = this.liveProjectId || open;
+    if ([...select.options].some(o => o.value === wanted)) select.value = wanted;
+    if (wanted && wanted !== this.liveProjectId) await this.chooseProject(wanted);
+  }
+
+  async chooseProject(projectId) {
+    const parcelSelect = document.getElementById("nyaya-parcel-select");
+    this.exampleOptions = this.exampleOptions || parcelSelect.innerHTML;
+    this.liveProjectId = projectId;
+    this.liveDraft = null;
+    this.draftRequest++; // drops answers still on their way for the parcel shown before
+    ["survey", "ulpin", "area", "circle-rate", "respondent"].forEach(name => {
+      const el = document.getElementById(`nyaya-input-${name}`);
+      if (el) el.readOnly = Boolean(projectId); // these come from the records
+    });
+    if (!projectId) {
+      parcelSelect.innerHTML = this.exampleOptions;
+      this.currentParcelId = parcelSelect.value;
+      this.loadParcelPreset(this.currentParcelId);
+      this.refreshAll();
+      return;
+    }
+    ["petitioner", "claim-rate", "assets", "grounds"].forEach(name => {
+      const el = document.getElementById(`nyaya-input-${name}`);
+      if (el) el.value = "";
+    });
+    try {
+      const { parcels } = await window.caseWorkspace.request(`/api/projects/${encodeURIComponent(projectId)}/parcels`);
+      if (this.liveProjectId !== projectId) return;
+      parcelSelect.innerHTML = parcels.map(p =>
+        `<option value="${escapeHtml(p.parcel_code)}">Survey ${escapeHtml(p.survey_number)}${p.village ? `, ${escapeHtml(p.village)}` : ""}</option>`).join("");
+      this.currentParcelId = parcelSelect.value;
+      if (parcels.length) this.requestDraft(0);
+      else this.showLiveMessage("This project has no parcels recorded yet.");
+    } catch (e) {
+      this.showLiveMessage(e.message);
+    }
+  }
+
+  showLiveMessage(text) {
+    this.liveDraft = null;
+    document.getElementById("nyaya-draft-canvas").textContent = text;
+    document.getElementById("nyaya-citations-list").innerHTML = "";
+    document.getElementById("nyaya-audit-checklist").innerHTML = "";
+    document.getElementById("nyaya-react-trace").style.display = "none";
+  }
+
+  /** Waits for a pause in typing, then asks the server for the draft. Only the newest answer is shown. */
+  requestDraft(wait = 600) {
+    clearTimeout(this.draftTimer);
+    const turn = ++this.draftRequest;
+    this.draftTimer = setTimeout(async () => {
+      const value = name => document.getElementById(`nyaya-input-${name}`).value.trim();
+      try {
+        const draft = await window.caseWorkspace.request("/api/drafts", {
+          json: {
+            parcel_code: this.currentParcelId,
+            document: NYAYA_DOCUMENTS[this.currentTemplate],
+            petitioner: value("petitioner"),
+            claim_rate_sqm: Number(value("claim-rate")) || null,
+            assets: value("assets"),
+            grounds: value("grounds")
+          }
+        });
+        if (turn !== this.draftRequest) return;
+        this.liveDraft = draft;
+        this.showLiveDraft();
+      } catch (e) {
+        if (turn === this.draftRequest) this.showLiveMessage(e.message);
+      }
+    }, wait);
+  }
+
+  showLiveDraft() {
+    const { facts } = this.liveDraft;
+    const fill = { survey: facts.survey_number, ulpin: facts.ulpin, area: facts.area_sqm, "circle-rate": facts.awarded_rate_sqm, respondent: facts.respondent };
+    Object.entries(fill).forEach(([name, value]) => {
+      const el = document.getElementById(`nyaya-input-${name}`);
+      if (el) el.value = value ?? "";
+    });
+    this.renderDraft();
+    this.renderCitations();
+    this.runComplianceAudit();
+    const used = [
+      ["Act", facts.act], ["Notification", facts.notification], ["Award", facts.award],
+      ["Court stays", facts.court_stays.join(", ") || "None in force"], ["Recorded owners", facts.owners.join(", ") || null]
+    ];
+    const trace = document.getElementById("nyaya-react-trace");
+    trace.style.display = "block";
+    trace.innerHTML = `<b>From the records${facts.is_synthetic ? " (example data)" : ""}</b>` + used.map(([label, value]) =>
+      `<div>${label}: ${value ? escapeHtml(value) : "Not recorded or not shown"}</div>`).join("");
   }
 
   close() {
@@ -179,12 +302,10 @@ class NyayaBotManager {
         this.currentTemplate = e.target.value;
         const tmpl = this.templates[this.currentTemplate];
         const groundsEl = document.getElementById("nyaya-input-grounds");
-        if (tmpl && groundsEl) {
+        if (tmpl && groundsEl && !this.liveProjectId) {
           groundsEl.value = tmpl.groundsPreset;
         }
-        this.renderDraft();
-        this.renderCitations();
-        this.runComplianceAudit();
+        this.refreshAll();
       });
     }
 
@@ -193,17 +314,17 @@ class NyayaBotManager {
     if (parcelSelect) {
       parcelSelect.addEventListener("change", (e) => {
         this.currentParcelId = e.target.value;
-        this.loadParcelPreset(this.currentParcelId);
-        this.renderDraft();
-        this.renderCitations();
-        this.runComplianceAudit();
+        if (!this.liveProjectId) this.loadParcelPreset(this.currentParcelId);
+        this.refreshAll();
       });
     }
 
-    // ReAct Generate button
+    const projectSelect = document.getElementById("nyaya-project-select");
+    if (projectSelect) projectSelect.addEventListener("change", e => this.chooseProject(e.target.value));
+
     const btnGenerate = document.getElementById("btn-nyaya-react-generate");
     if (btnGenerate) {
-      btnGenerate.addEventListener("click", () => this.executeReActWorkflow());
+      btnGenerate.addEventListener("click", () => this.refreshAll());
     }
 
     // Copy button
@@ -236,7 +357,7 @@ class NyayaBotManager {
     inputIds.forEach(id => {
       const el = document.getElementById(id);
       if (el) {
-        el.addEventListener("input", () => this.renderDraft());
+        el.addEventListener("input", () => (this.liveProjectId ? this.requestDraft() : this.renderDraft()));
       }
     });
 
@@ -318,78 +439,13 @@ class NyayaBotManager {
     };
   }
 
-  executeReActWorkflow() {
-    if (this.isGenerating) return;
-    this.isGenerating = true;
-
-    const traceBox = document.getElementById("nyaya-react-trace");
-    const btn = document.getElementById("btn-nyaya-react-generate");
-    if (btn) btn.innerHTML = `<span>⏳</span><span>ReAct Agent Synthesizing...</span>`;
-
-    const d = this.getFormData();
-    const tmpl = this.templates[this.currentTemplate];
-
-    const steps = [
-      {
-        thought: `Analyzing factual dispute matrix for Survey No. ${d.survey} (${d.areaSqm} sq.m) under ${tmpl.statute}.`,
-        action: `SearchStatutoryProvisions(query="RFCTLARR 2013 Section 15, Section 10 multi-crop bar, Section 64")`,
-        observation: `Identified mandatory 60-day limitation window; Section 10 requirement of equivalent wasteland conversion.`
-      },
-      {
-        thought: `Evaluating Section 29 valuation discrepancy (Claimed: ₹${d.claimRate}/sq.m vs Gazetted: ₹${d.circleRate}/sq.m).`,
-        action: `VerifyValuationSchedule(survey="${d.survey}", assets="${d.assets}")`,
-        observation: `Verified standing assets: 2 borewells, 24 fruit trees. Solatium shortfall of ₹3.22 Cr detected under Section 30(1).`
-      },
-      {
-        thought: `Structuring formal legal pleading with cause title, statutory grounds, prayer clause, and verification on affidavit.`,
-        action: `SynthesizeJudicialDraft(template="${this.currentTemplate}", forum="${tmpl.forum}")`,
-        observation: `Pleading structured in compliance with High Court & CALA quasi-judicial formatting guidelines.`
-      }
-    ];
-
-    if (traceBox) {
-      traceBox.style.display = "block";
-      traceBox.innerHTML = `
-        <div style="font-weight: 800; font-size: 0.78rem; color: #002147; margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between;">
-          <span>🤖 NyayaBot ReAct Execution Trace</span>
-          <span style="font-size: 0.70rem; color: #16a34a; font-weight: 700;">● Active</span>
-        </div>
-      `;
-    }
-
-    let stepIdx = 0;
-    const renderNextStep = () => {
-      if (stepIdx < steps.length) {
-        const s = steps[stepIdx];
-        if (traceBox) {
-          const item = document.createElement("div");
-          item.className = "nyaya-trace-step";
-          item.style.cssText = "background: #ffffff; border: 1px solid #cbd5e1; border-left: 3px solid #002147; border-radius: 4px; padding: 6px 10px; margin-bottom: 6px; font-size: 0.74rem;";
-          item.innerHTML = `
-            <div style="color: #475569; margin-bottom: 2px;"><strong>💭 Thought:</strong> ${s.thought}</div>
-            <div style="color: #1e40af; margin-bottom: 2px; font-family: monospace;"><strong>⚡ Action:</strong> ${s.action}</div>
-            <div style="color: #047857;"><strong>👁️ Observation:</strong> ${s.observation}</div>
-          `;
-          traceBox.appendChild(item);
-        }
-        stepIdx++;
-        setTimeout(renderNextStep, 350);
-      } else {
-        this.isGenerating = false;
-        if (btn) btn.innerHTML = `<span>⚡</span><span>Re-Draft with ReAct Agent</span>`;
-        this.renderDraft();
-        this.renderCitations();
-        this.runComplianceAudit();
-        if (window.app && window.app.showNotification) {
-          window.app.showNotification("NyayaBot: Legal Document Drafted with 100% Citation Traceability!", "success");
-        }
-      }
-    };
-
-    renderNextStep();
+  /** The text on the screen: the server's draft for real land, otherwise a marked example. */
+  currentDraftText() {
+    if (this.liveProjectId) return this.liveDraft ? `${this.liveDraft.text}\n\n${this.liveDraft.disclaimer}` : "";
+    return `${NYAYA_EXAMPLE}\n\n${this.exampleDraftText()}`;
   }
 
-  generateDraftText() {
+  exampleDraftText() {
     const d = this.getFormData();
     const tmpl = this.templates[this.currentTemplate];
     const today = new Date().toLocaleDateString("en-IN", { day: "2-digit", month: "long", year: "numeric" });
@@ -567,7 +623,7 @@ APPLICATION REQUIRING REFERENCE UNDER SECTION 76 AS TO APPORTIONMENT OF COMPENSA
 ----------------------------------------------------------------------------------------------------
 
 1. The Applicant submits that in respect of land acquired in Survey No. ${d.survey} (ULPIN: ${d.ulpin}), a title apportionment dispute exists between co-heirs.
-2. Under Section 76 of the RFCTLARR Act 2013, when any dispute arises as to the apportionment of compensation among persons interested, the Collector SHALL refer such dispute to the Authority.
+2. Under Section 76 of the RFCTLARR Act 2013, when any dispute arises as to the apportionment of compensation among persons interested, the Collector may refer such dispute to the Authority.
 3. Under Section 77(2), the Collector is obligated to deposit the entire compensation of ₹6,90,23,560 into the Authority / District Court interest-bearing escrow, rather than releasing to unilateral claimants.
 4. PRAYER: Direct the Collector to deposit disputed compensation in Court Escrow and refer the dispute under Section 76.
 
@@ -604,13 +660,19 @@ DATED: ${today} | APPLICANT`;
   renderDraft() {
     const draftBox = document.getElementById("nyaya-draft-canvas");
     if (!draftBox) return;
-    const text = this.generateDraftText();
+    const text = this.currentDraftText();
     draftBox.textContent = text;
   }
 
   renderCitations() {
     const citationsList = document.getElementById("nyaya-citations-list");
     if (!citationsList) return;
+
+    if (this.liveProjectId) {
+      citationsList.innerHTML = this.liveDraft ? this.liveDraft.provisions.map(p => `
+        <div class="nyaya-row"><b>${escapeHtml(p.section)}</b><div>${escapeHtml(p.text)}</div></div>`).join("") : "";
+      return;
+    }
 
     const citations = [
       { sec: "RFCTLARR 2013 Sec 10", title: "Restriction on Acquisition of Multi-Crop Land", status: "STRICT STATUTORY BAR", color: "#b91c1c" },
@@ -631,7 +693,7 @@ DATED: ${today} | APPLICANT`;
           <div style="font-size: 0.76rem; color: #64748b;">${c.title}</div>
         </div>
         <span style="font-size: 0.70rem; font-weight: 800; color: ${c.color}; background: #f1f5f9; padding: 3px 8px; border-radius: 4px; border: 1px solid #cbd5e1;">
-          ✓ ${c.status}
+          ${c.status}
         </span>
       </div>
     `).join("");
@@ -640,6 +702,12 @@ DATED: ${today} | APPLICANT`;
   async runComplianceAudit() {
     const auditContainer = document.getElementById("nyaya-audit-checklist");
     if (!auditContainer) return;
+    if (this.liveProjectId) {
+      const mark = ok => (ok === null ? "Check by hand" : ok ? "OK" : "Problem");
+      auditContainer.innerHTML = this.liveDraft ? `<div class="nyaya-row">${escapeHtml(this.liveDraft.disclaimer)}</div>` + this.liveDraft.checks.map(c => `
+        <div class="nyaya-row nyaya-${c.ok === null ? "hand" : c.ok ? "ok" : "problem"}"><b>${mark(c.ok)}: ${escapeHtml(c.label)}</b><div>${escapeHtml(c.detail)}</div></div>`).join("") : "";
+      return;
+    }
 
     let cxxData = null;
     try {
@@ -664,7 +732,7 @@ DATED: ${today} | APPLICANT`;
       }
     } catch (e) {}
 
-    const disclaimerBanner = `<div style="background:#fffbeb; border:1px solid #fcd34d; color:#92400e; border-radius:6px; padding:8px 12px; margin-bottom:10px; font-size:0.76rem; font-weight:600;">Drafting Aid Notice: Template-assisted reference draft only (not formal legal advice). Review all filings and limitation dates with the District Legal Services Authority (DLSA) or qualified legal counsel.</div>`;
+    const disclaimerBanner = `<div class="nyaya-row">${NYAYA_EXAMPLE}</div><div style="background:#fffbeb; border:1px solid #fcd34d; color:#92400e; border-radius:6px; padding:8px 12px; margin-bottom:10px; font-size:0.76rem; font-weight:600;">Drafting Aid Notice: Template-assisted reference draft only (not formal legal advice). Review all filings and limitation dates with the District Legal Services Authority (DLSA) or qualified legal counsel.</div>`;
     const engineLabel = (cxxData && cxxData.cxx_native) ? "C++17 Native Engine" : (cxxData ? "Verified Backend Engine (v2)" : "Offline Template Check");
     const cxxLatencyBadge = cxxData
       ? `<div style="background: #eef2ff; border: 1px solid #c7d2fe; border-radius: 4px; padding: 4px 8px; margin-bottom: 8px; font-size: 0.72rem; color: #3730a3; font-weight: 700;">${engineLabel} | Statutory Score: ${cxxData.statutory_compliance_score}/100 | ${cxxData.primary_citation || ""}</div>`
@@ -672,16 +740,16 @@ DATED: ${today} | APPLICANT`;
 
     const checklist = [
       { item: "Statutory Limitation Period Compliance", rule: "Act-specific window (RFCTLARR Sec 15: 60d / Sec 64: 42d; NH Act Sec 3C: 21d)", result: cxxData ? (cxxData.limitation_compliant ? `WITHIN WINDOW (${cxxData.limitation_days_remaining} days remaining)` : `BARRED (${cxxData.limitation_days_remaining} days past deadline)`) : "Offline - verify against official gazette date", pass: cxxData ? Boolean(cxxData.limitation_compliant) : false },
-      { item: "Locus Standi & Land Schedule Integrity", rule: "Survey No., ULPIN, and recorded Khata verified with state RoR", result: "Verify against certified RoR extract prior to filing", pass: true },
+      { item: "Locus Standi & Land Schedule Integrity", rule: "Survey No., ULPIN, and recorded Khata verified with state RoR", result: "Verify against certified RoR extract prior to filing", pass: null },
       { item: "Compulsory Solatium Clause (Sec 30(1))", rule: "Draft expressly claims 100% solatium on multiplied value & assets", result: cxxData ? (cxxData.solatium_compliant ? "PASSED (100% statutory solatium verified)" : `DEFICIT (${cxxData.solatium_deficit_percent}% below mandate)`) : "Check award order manually", pass: cxxData ? Boolean(cxxData.solatium_compliant) : true },
-      { item: "Section 29 Standing Assets Enumeration", rule: "Fruit trees, timber, and borewells itemized with valuation details", result: "Confirm against Joint Measurement Survey sheet", pass: true },
-      { item: "Affidavit Verification & Solemn Affirmation", rule: "Verification clause conforms to applicable procedural rules", result: "Review with DLSA / counsel before filing", pass: true },
+      { item: "Section 29 Standing Assets Enumeration", rule: "Fruit trees, timber, and borewells itemized with valuation details", result: "Confirm against Joint Measurement Survey sheet", pass: null },
+      { item: "Affidavit Verification & Solemn Affirmation", rule: "Verification clause conforms to applicable procedural rules", result: "Review with DLSA / counsel before filing", pass: null },
       { item: "Pre-Possession Compensation Deposit Check", rule: "RFCTLARR Sec 38 / NH Act Sec 3H deposit check before possession", result: cxxData ? (cxxData.sec38_possession_embargo_active ? "EMBARGO ACTIVE (compensation not fully deposited)" : "DEPOSIT VERIFIED") : "Verify escrow deposit receipt", pass: cxxData ? !cxxData.sec38_possession_embargo_active : true }
     ];
 
     auditContainer.innerHTML = disclaimerBanner + cxxLatencyBadge + checklist.map(c => `
       <div style="background: #ffffff; border: 1.5px solid ${c.pass ? '#bbf7d0' : '#fecaca'}; border-radius: 6px; padding: 10px 14px; margin-bottom: 8px; display: flex; align-items: flex-start; gap: 10px;">
-        <span style="font-size: 1.1rem; color: ${c.pass ? '#16a34a' : '#dc2626'}; font-weight: 800;">${c.pass ? '✓' : '✗'}</span>
+        <span style="font-size: 1.1rem; color: ${c.pass ? '#16a34a' : '#dc2626'}; font-weight: 800;">${c.pass === null ? '•' : c.pass ? '✓' : '✗'}</span>
         <div style="flex: 1;">
           <div style="font-weight: 700; font-size: 0.82rem; color: #002147;">${c.item}</div>
           <div style="font-size: 0.74rem; color: #64748b; margin-bottom: 2px;">${c.rule}</div>
@@ -692,7 +760,7 @@ DATED: ${today} | APPLICANT`;
   }
 
   copyDraftToClipboard() {
-    const text = this.generateDraftText();
+    const text = this.currentDraftText();
     navigator.clipboard.writeText(text).then(() => {
       if (window.app && window.app.showNotification) {
         window.app.showNotification("Legal draft copied to clipboard successfully!", "success");
@@ -705,7 +773,7 @@ DATED: ${today} | APPLICANT`;
   }
 
   downloadDraftFile() {
-    const text = this.generateDraftText();
+    const text = this.currentDraftText();
     const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");

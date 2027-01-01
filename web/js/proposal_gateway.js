@@ -77,6 +77,7 @@ class ProposalGatewayManager {
             <span style="background:#dbeafe; color:#1e40af; padding:2px 6px; border-radius:3px; font-weight:700; margin-left:6px;">${this.currentUser.role}</span>
             <span style="color:#475569; margin-left:6px;">Jurisdiction: ${escapeHtml(jur)}</span>
           </div>
+          ${["ADMIN", "MINISTRY_DOLR"].includes(this.currentUser.role) ? `<button type="button" onclick="window.caseWorkspace.openPlaces()" style="padding:4px 10px; font-size:0.74rem; border:1px solid #94a3b8; background:#fff; color:#0f172a; border-radius:4px; cursor:pointer;">Official place lists</button>` : ""}
           <button type="button" onclick="window.proposalGateway.logout()" style="padding:4px 10px; font-size:0.74rem; border:1px solid #94a3b8; background:#fff; color:#0f172a; border-radius:4px; cursor:pointer;">Sign Out</button>
         </div>`;
     } else {

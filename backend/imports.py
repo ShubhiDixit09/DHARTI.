@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 from backend.audit import append_audit_event
 from backend.db.models import IngestionJob, Parcel, ParcelOwner, Payment, Project, User
 from backend.lifecycle import active_award
+from backend.places_api import VillageFinder
 from backend.security import mask_identifier
 
 
@@ -199,6 +200,7 @@ class _ParcelWriter:
         self.db = db
         self.project = project
         self.seen: set[int] = set()
+        self.villages = VillageFinder(db)
 
     def find(self, parcel_code: str, survey_number: str, sub_division: str) -> Optional[Parcel]:
         if parcel_code:
@@ -309,6 +311,9 @@ class _ParcelWriter:
         elif (variance := _variance_pct(parcel.polygon_area_sqm, parcel.ror_area_sqm)) > AREA_TOLERANCE_PCT:
             warnings.append(f"Area variance {variance:.2f}% between polygon and RoR exceeds the 1% tolerance.")
 
+        # A spelling to check; it does not hold the parcel back.
+        village_note = self.villages.assign(parcel)
+
         if parcel.has_court_stay:
             parcel.state_status = "InjunctionImposed"
             warnings.append("Parcel is under a court stay.")
@@ -318,6 +323,8 @@ class _ParcelWriter:
             parcel.state_status = status
         elif parcel.state_status in ("Quarantined", "InjunctionImposed"):
             parcel.state_status = "Notified"  # the problem recorded earlier is resolved
+        if village_note:
+            warnings.append(village_note)
         parcel.data_origin = "BULK_IMPORT"
         parcel.is_synthetic = False
         self.db.flush()

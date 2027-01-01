@@ -72,6 +72,7 @@ from backend.db.seed import ensure_bootstrap_admin, seed_database
 from backend.db.session import SessionLocal, get_db, init_db
 from backend.imports import import_geojson, import_kml, import_pfms_csv, import_ror_csv
 from backend.assistant import router as assistant_router
+from backend.drafting import router as drafting_router
 from backend.places_api import find_district, router as places_router
 from backend.grievance_api import router as grievance_router
 from backend.lifecycle import as_utc
@@ -582,6 +583,7 @@ app.include_router(lifecycle_router)
 app.include_router(grievance_router)
 app.include_router(assistant_router)
 app.include_router(places_router)
+app.include_router(drafting_router)
 
 
 # ---------------------------------------------------------------------------
@@ -636,6 +638,7 @@ def get_project_parcels(
                 "survey_number": pa.survey_number,
                 "sub_division": pa.sub_division,
                 "village": pa.village,
+                "village_lgd_code": pa.village_lgd_code,
                 "taluk": pa.taluk,
                 "district": pa.district,
                 "chainage_start_km": pa.chainage_start_km,
@@ -1675,8 +1678,13 @@ if settings.web_dir.exists():
         app.mount("/downloads", StaticFiles(directory=str(settings.web_dir / "downloads")), name="downloads")
 
     @app.get("/")
+    @app.get("/index.html")  # where the installed web app starts
     def serve_index():
         return FileResponse(str(settings.web_dir / "index.html"))
+
+    @app.get("/service-worker.js")
+    def serve_service_worker():
+        return FileResponse(str(settings.web_dir / "service-worker.js"), headers={"Cache-Control": "no-cache"})
 
     @app.get("/manifest.json")
     def serve_manifest():

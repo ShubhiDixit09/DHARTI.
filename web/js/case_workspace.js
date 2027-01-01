@@ -172,6 +172,44 @@ class CaseWorkspace {
     await this.refresh();
   }
 
+  /** Administrators load the Local Government Directory's lists here. */
+  async openPlaces(done = "") {
+    this.projectId = null;
+    this.panel().style.display = "flex";
+    document.getElementById("cw-title").textContent = "Official place lists";
+    document.getElementById("cw-body").innerHTML = "";
+    this.message(done);
+    try {
+      const { districts } = await this.request("/api/places/districts");
+      document.getElementById("cw-body").innerHTML = `
+        <p>${districts.length ? `${districts.length} districts are loaded.` : "No district list is loaded yet, so place names are not checked."}
+          Download the lists from lgdirectory.gov.in and save each one as CSV (UTF-8).</p>
+        <form data-cw-form="places" class="cw-form">
+          <label>List
+            <select name="kind">
+              <option value="districts">Districts of India (replaces the whole list)</option>
+              <option value="villages" ${districts.length ? "" : "disabled"}>Villages of one or more districts</option>
+            </select>
+          </label>
+          <label class="cw-file">File<input type="file" name="file" accept=".csv" required /></label>
+          <button type="submit" class="btn-action btn-primary">Upload</button>
+        </form>
+        <p>Load the district list first. Each project and parcel then gets its official code where the name matches exactly one place.</p>`;
+    } catch (e) {
+      this.message(e.message, true);
+    }
+  }
+
+  async uploadPlaces(formEl) {
+    const kind = formEl.elements.kind.value;
+    const body = new FormData();
+    body.append("file", formEl.elements.file.files[0]);
+    const r = await this.request(`/api/places/${kind}/import`, { method: "POST", body });
+    await this.openPlaces(kind === "districts"
+      ? `${r.districts} districts loaded. ${r.projects_matched} projects matched, ${r.projects_unmatched} did not.`
+      : `${r.villages} villages loaded. ${r.parcels_matched} parcels matched, ${r.parcels_unmatched} did not.`);
+  }
+
   close() {
     this.panel().style.display = "none";
   }
@@ -260,7 +298,7 @@ class CaseWorkspace {
         <select id="cw-form-select"><option value="">Choose a record</option>${Object.entries(CASE_FORMS).map(([k, f]) => `<option value="${k}">${escapeHtml(f.title)}</option>`).join("")}</select>
       </label>
       <div id="cw-form"></div>
-      ${table("Parcels", ["Survey", "Area (sqm)", "State", "Sanctioned", "Paid"], this.parcels.map(p => [p.survey_number, p.ror_area_sqm, p.state_status, money(p.sanctioned_amount_inr), money(p.disbursed_amount_inr)]))}
+      ${table("Parcels", ["Survey", "Village", "Village code", "Area (sqm)", "State", "Sanctioned", "Paid"], this.parcels.map(p => [p.survey_number, p.village || null, p.village_lgd_code, p.ror_area_sqm, p.state_status, money(p.sanctioned_amount_inr), money(p.disbursed_amount_inr)]))}
       ${table("Notifications", ["Number", "Published", "Objections until"], d.notifications.map(n => [n.notification_ref, n.published_on, n.objections_until || "Not applicable"]))}
       ${table("Objections", ["Reference", "Parcel", "Objector", "Filed", "Status"], d.objections.map(o => [o.docket_ref, this.parcelName(o.parcel_id), o.complainant_name || "Hidden", o.filed_on, o.status]))}
       ${table("Court stays", ["Case", "Parcel", "From", "Vacated"], d.court_stays.map(s => [s.case_ref, this.parcelName(s.parcel_id), s.stayed_from, s.vacated_on || "In force"]))}
@@ -336,7 +374,8 @@ class CaseWorkspace {
         done = await this.saveSurvey(this.formValues(key, formEl));
         formEl.reset();
         if (!navigator.onLine) return this.message(done);
-      } else if (key === "import") done = await this.importFile(formEl);
+      } else if (key === "places") return await this.uploadPlaces(formEl);
+      else if (key === "import") done = await this.importFile(formEl);
       else {
         const values = this.formValues(key, formEl);
         await this.request(CASE_FORMS[key].path(encodeURIComponent(this.projectId), values), { json: values });

@@ -205,6 +205,7 @@ class Parcel(Base):
     district: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     taluk: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     village: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    village_lgd_code: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     survey_number: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     sub_division: Mapped[str] = mapped_column(String(32), nullable=False, default="")
     chainage_start_km: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
@@ -540,6 +541,16 @@ class LgdDistrict(Base):
     district_name: Mapped[str] = mapped_column(String(128), nullable=False)
     state_code: Mapped[int] = mapped_column(Integer, nullable=False)
     state_name: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+
+
+class LgdVillage(Base):
+    __tablename__ = "lgd_villages"
+
+    village_code: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    village_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    subdistrict_code: Mapped[int] = mapped_column(Integer, nullable=False)
+    subdistrict_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    district_code: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
 
 
 class IngestionJob(Base):

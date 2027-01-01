@@ -55,7 +55,21 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expi
 
 
 def init_db() -> None:
-    Base.metadata.create_all(bind=engine)
+    """Brings the schema up to date: Alembic on PostgreSQL, create_all on local SQLite."""
+    if engine.dialect.name == "postgresql":
+        from alembic import command
+        from alembic.config import Config
+
+        cfg = Config()
+        cfg.set_main_option("script_location", str(Path(__file__).resolve().parent / "migrations"))
+        command.upgrade(cfg, "head")
+    else:
+        Base.metadata.create_all(bind=engine)
+
+    from backend.audit import ensure_audit_head
+
+    with SessionLocal() as db:
+        ensure_audit_head(db)
 
 
 def get_db() -> Generator[Session, None, None]:

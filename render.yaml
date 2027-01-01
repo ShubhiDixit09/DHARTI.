@@ -19,12 +19,26 @@ services:
         sync: false
       - key: DHARTI_SESSION_SECRET
         generateValue: true
+      # First administrator, created once when the database has none (password: 12+ characters)
+      - key: DHARTI_BOOTSTRAP_ADMIN_EMAIL
+        sync: false
+      - key: DHARTI_BOOTSTRAP_ADMIN_PASSWORD
+        sync: false
+      - key: CLIENT_IP_HEADER
+        value: CF-Connecting-IP
+      # Render's disk is wiped on every deploy, so documents need S3-compatible storage
       - key: VAULT_BACKEND
-        value: local
+        value: s3
       - key: S3_BUCKET
         sync: false
       - key: S3_REGION
         value: ap-south-1
+      - key: S3_ENDPOINT_URL
+        sync: false
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
       - key: GDRIVE_WEBHOOK_URL
         sync: false
       - key: DHARTI_VAULT_SECRET

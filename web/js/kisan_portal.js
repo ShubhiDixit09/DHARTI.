@@ -282,8 +282,8 @@ class KisanPortalManager {
 
         data = {
           survey: `${match.survey_number}/${match.sub_division || '1'}`,
-          ulpin: match.ulpin || "99000000000000",
-          khatedar: `${match.owner_name} (${match.khata_number || 'Khata Verified'})`,
+          ulpin: match.ulpin || "Not provided",
+          khatedar: `${match.owner_name || 'Not provided'} (${match.khata_number || 'Khata not provided'})`,
           village: `${match.village || proj.district || 'Corridor Sector'}, ${match.taluk || proj.district || 'Taluk'}`,
           stageHindi: isReady 
             ? "कब्जा पूर्ण / निर्माण हेतु तैयार (Possession Handed Over)"
@@ -294,7 +294,7 @@ class KisanPortalManager {
           residualAreaSqm: resArea,
           awardAmountCr: awardCr,
           paymentStatus: match.payment_status === "SUCCESS" 
-            ? `100% PFMS DBT Disbursed (UTR: ${match.bank_utr || 'VERIFIED'})` 
+            ? `100% PFMS DBT Disbursed (UTR: ${match.bank_utr || 'not provided'})` 
             : `₹${awardCr.toFixed(2)} Cr In Judicial / Escrow Custody`,
           paymentClass: match.payment_status === "SUCCESS" ? "text-success" : "text-danger",
           courtStay: isStay,

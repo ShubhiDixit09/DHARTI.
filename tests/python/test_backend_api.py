@@ -10,19 +10,28 @@ persistent SHA-256 audit chain integrity & tamper detection, and honest probes.
 
 from __future__ import annotations
 
+import math
 import os
+import subprocess
 import sys
 import tempfile
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from shapely.geometry import Polygon
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 # Configure isolated temporary SQLite database and vault before importing backend
 _TMP_DIR = tempfile.TemporaryDirectory(prefix="dharti_test_")
-os.environ["DHARTI_DB_URL"] = f"sqlite:///{Path(_TMP_DIR.name, 'test.db').as_posix()}"
+# TEST_DATABASE_URL runs the same suite on PostgreSQL + PostGIS. It must be an empty database.
+os.environ["DHARTI_DB_URL"] = (
+    os.getenv("TEST_DATABASE_URL") or f"sqlite:///{Path(_TMP_DIR.name, 'test.db').as_posix()}"
+)
 os.environ["VAULT_LOCAL_DIR"] = str(Path(_TMP_DIR.name, "vault"))
 os.environ["ENV_MODE"] = "development"
 os.environ["ALLOW_DEV_SEED"] = "true"
@@ -35,9 +44,12 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from backend.db.models import AuditLogEntry, Parcel, User  # noqa: E402
+from backend.audit import verify_audit_chain  # noqa: E402
+from backend.config import settings  # noqa: E402
+from backend.db.models import AuditLogEntry, Parcel, Payment  # noqa: E402
 from backend.db.seed import seed_database  # noqa: E402
 from backend.db.session import SessionLocal, engine, init_db  # noqa: E402
+from backend.imports import polygon_area_sqm  # noqa: E402
 from backend.main import app  # noqa: E402
 
 
@@ -105,7 +117,10 @@ def test_ssrf_and_fake_online_elimination(client: TestClient):
         assert r.json()["success"] is False
         assert r.json()["health_status"] == "BLOCKED_BY_POLICY"
 
-    r_db = client.post("/api/connectors/test-db", json={"url": "postgresql://u:p@127.0.0.1:5432/postgres"})
+    custom_db = {"url": "postgresql://u:p@127.0.0.1:5432/postgres"}
+    assert client.post("/api/connectors/test-db", json=custom_db).status_code == 403
+    tok = _login(client, "admin@dharti.local", "TestAdmin#2026")
+    r_db = client.post("/api/connectors/test-db", json=custom_db, headers=_auth_header(tok))
     assert r_db.json()["success"] is False
     assert r_db.json()["status"] == "BLOCKED_BY_POLICY"
 
@@ -420,19 +435,242 @@ def test_mis_reports_alerts_field_sync_and_audit_chain(client: TestClient):
     assert sv_dup.json()["idempotent_replay"] is True
 
     # Persistent SHA-256 audit chain integrity
-    verify_ok = client.get("/api/audit/verify").json()
+    verify_ok = client.get("/api/audit/verify", headers=_auth_header(tok)).json()
     assert verify_ok["valid"] is True and verify_ok["checked_count"] >= 5
 
-    # Tamper detection test
-    db = SessionLocal()
-    ev = db.query(AuditLogEntry).order_by(AuditLogEntry.sequence_no.asc()).first()
-    orig_action = ev.action
-    ev.action = "TAMPERED_RECORD"
-    db.commit()
-    try:
-        verify_bad = client.get("/api/audit/verify").json()
-        assert verify_bad["valid"] is False
-    finally:
-        ev.action = orig_action
-        db.commit()
-        db.close()
+
+def test_audit_log_rejects_or_exposes_tampering(client: TestClient):
+    def edit_first(db):
+        db.query(AuditLogEntry).filter(AuditLogEntry.sequence_no == 1).update({"action": "TAMPERED_RECORD"})
+
+    def delete_newest(db):
+        last = db.query(AuditLogEntry).order_by(AuditLogEntry.sequence_no.desc()).first()
+        db.query(AuditLogEntry).filter(AuditLogEntry.id == last.id).delete()
+
+    for tamper in (edit_first, delete_newest):
+        with SessionLocal() as db:
+            if engine.dialect.name == "postgresql":
+                with pytest.raises(DBAPIError, match="append-only"):
+                    tamper(db)
+            else:
+                tamper(db)
+                db.flush()
+                assert verify_audit_chain(db)["valid"] is False
+            db.rollback()
+            assert verify_audit_chain(db)["valid"] is True
+
+
+def test_simultaneous_logins_keep_the_audit_chain_intact(client: TestClient):
+    def login(_):
+        return client.post(
+            "/api/auth/login", json={"email": "admin@dharti.local", "password": "TestAdmin#2026"}
+        ).status_code
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        assert set(pool.map(login, range(30))) == {200}
+    with SessionLocal() as db:
+        assert verify_audit_chain(db)["valid"] is True
+
+
+def test_district_officer_cannot_reach_other_districts(client: TestClient):
+    admin = _auth_header(_login(client, "admin@dharti.local", "TestAdmin#2026"))
+    gujarat = _auth_header(_login(client, "cala.bharuch@dharti.local", "TestDemo#2026"))
+
+    doc_uid = client.post(
+        "/api/documents/upload",
+        data={"title": "Karnataka only", "project_id": "SYN-HWY-KA-001"},
+        files={"file": ("a.txt", b"private", "text/plain")},
+        headers=admin,
+    ).json()["doc_uid"]
+    assert client.get(f"/api/documents/{doc_uid}/download", headers=gujarat).status_code == 403
+    assert client.get(f"/api/documents/{doc_uid}/versions", headers=gujarat).status_code == 403
+    new_version = client.post(
+        "/api/documents/upload",
+        data={"existing_doc_uid": doc_uid},
+        files={"file": ("b.txt", b"replaced", "text/plain")},
+        headers=gujarat,
+    )
+    assert new_version.status_code == 403
+    assert doc_uid not in client.get("/api/documents", headers=gujarat).text
+    for path in ("/api/households", "/api/alerts", "/api/imports/jobs", "/api/field-surveys"):
+        assert client.get(path, headers=admin).status_code == 200, path
+        listing = client.get(path, headers=gujarat)
+        assert listing.status_code == 200, path
+        assert "SYN-HWY-KA-001" not in listing.text, path
+
+
+def test_personal_data_needs_an_official_login(client: TestClient):
+    client.cookies.clear()  # earlier logins left a session cookie
+    for path in ("/api/households", "/api/alerts", "/api/audit/verify", "/api/notifications"):
+        assert client.get(path).status_code == 401, path
+    for parcels in (
+        client.get("/api/projects/SYN-HWY-KA-001/parcels").json()["parcels"],
+        client.get("/api/parcels").json()["parcels"],
+    ):
+        assert parcels
+        assert not any(p.get("owners") for p in parcels)
+        assert not any("owner_name" in p for p in parcels)
+
+
+def test_file_content_must_match_extension(client: TestClient):
+    tok = _login(client, "admin@dharti.local", "TestAdmin#2026")
+    r = client.post(
+        "/api/documents/upload",
+        data={"title": "Fake"},
+        files={"file": ("order.pdf", b"<script>alert(1)</script>", "application/pdf")},
+        headers=_auth_header(tok),
+    )
+    assert r.status_code == 400
+
+
+def test_uploads_are_refused_when_storage_would_lose_them(client: TestClient, monkeypatch):
+    tok = _login(client, "admin@dharti.local", "TestAdmin#2026")
+    monkeypatch.setattr(settings, "env_mode", "production")
+    r = client.post(
+        "/api/documents/upload",
+        data={"title": "Order"},
+        files={"file": ("order.txt", b"text", "text/plain")},
+        headers=_auth_header(tok),
+    )
+    assert r.status_code == 503
+
+
+def test_hindi_filename_can_be_downloaded(client: TestClient):
+    auth = _auth_header(_login(client, "admin@dharti.local", "TestAdmin#2026"))
+    doc = client.post(
+        "/api/documents/upload", data={"title": "आदेश"}, files={"file": ("आदेश.txt", b"text", "text/plain")}, headers=auth
+    ).json()
+    assert client.get(f"/api/documents/{doc['doc_uid']}/download", headers=auth).content == b"text"
+
+
+def _import(client: TestClient, kind: str, content: str, project: str = "SYN-HWY-KA-001") -> dict:
+    tok = _login(client, "admin@dharti.local", "TestAdmin#2026")
+    r = client.post(
+        f"/api/imports/{kind}",
+        data={"project_id": project},
+        files={"file": ("upload.txt", content.encode(), "text/plain")},
+        headers=_auth_header(tok),
+    )
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def _parcel(survey_number: str) -> Parcel:
+    with SessionLocal() as db:
+        return db.query(Parcel).filter(Parcel.survey_number == survey_number).one()
+
+
+def test_polygon_area_is_measured_on_the_ellipsoid():
+    # Reference: area between latitudes on WGS84, R2 from the authalic sphere formula.
+    e2 = 0.00669437999014
+    a = 6378137.0
+    e = math.sqrt(e2)
+
+    def zone(lat):
+        x = e * math.sin(math.radians(lat))
+        return math.sin(math.radians(lat)) / (1 - x * x) + math.atanh(x) / e
+
+    for lat in (10.0, 23.0, 34.0):
+        expected = a * a * (1 - e2) / 2 * math.radians(0.001) * (zone(lat + 0.001) - zone(lat))
+        square = Polygon([(77, lat), (77.001, lat), (77.001, lat + 0.001), (77, lat + 0.001)])
+        assert polygon_area_sqm(square) == pytest.approx(expected, rel=1e-5)
+
+
+def test_imports_never_invent_values_and_join_on_survey_number(client: TestClient):
+    job = _import(client, "ror-csv", "survey_number,area_sqm,owners\n901/1,9000,Asha Devi\n")
+    assert job["records_accepted"] == 1
+    parcel = _parcel("901/1")
+    assert parcel.ulpin is None and parcel.chainage_start_km is None
+
+    # The polygon for the same survey updates that parcel, and the area mismatch is caught.
+    ring = "[[77.70,13.20],[77.701,13.20],[77.701,13.201],[77.70,13.201],[77.70,13.20]]"
+    feature = (
+        '{"type":"Feature","properties":{"survey_number":"901/1"},'
+        '"geometry":{"type":"Polygon","coordinates":[%s]}}' % ring
+    )
+    assert _import(client, "geojson", feature)["records_quarantined"] == 1
+    joined = _parcel("901/1")
+    assert joined.id == parcel.id
+    assert joined.ror_area_sqm == 9000 and joined.polygon_area_sqm == pytest.approx(12000, rel=0.02)
+
+    swapped = feature.replace("77.70", "13.20")
+    assert _import(client, "geojson", swapped)["records_rejected"] == 1
+
+
+def test_import_cannot_change_another_projects_parcel(client: TestClient):
+    with SessionLocal() as db:
+        other = db.query(Parcel).filter(Parcel.project_id != "SYN-HWY-KA-001").first()
+    job = _import(client, "ror-csv", f"survey_number,area_sqm,parcel_code\nX,1,{other.parcel_code}\n")
+    assert job["records_rejected"] == 1
+    with SessionLocal() as db:
+        assert db.get(Parcel, other.id).ror_area_sqm == other.ror_area_sqm
+
+
+def test_one_bad_row_does_not_lose_the_rest(client: TestClient):
+    job = _import(
+        client,
+        "ror-csv",
+        "survey_number,area_sqm,owners\n911,nan,A\n912,1000,A:60;B:60\n913,1000,A\n913,1000,B\n914,1000,B\n",
+    )
+    assert (job["records_accepted"], job["records_rejected"]) == (2, 3)
+
+
+def test_payments_add_up_and_cannot_exceed_the_sanction(client: TestClient):
+    _import(client, "ror-csv", "survey_number,area_sqm,sanctioned_amount_inr\n921,1000,5400000\n")
+    header = "mandate_id,survey_number,sanctioned_amount_inr,disbursed_amount_inr,utr,status\n"
+    both = header + "P-1,921,2000000,2000000,UTR1,SETTLED\nP-2,921,3400000,3400000,UTR2,SETTLED\n"
+    assert _import(client, "pfms-csv", both)["records_accepted"] == 2
+    assert _parcel("921").disbursed_amount_inr == 5400000
+    _import(client, "pfms-csv", both)  # the same file again changes nothing
+    assert _parcel("921").disbursed_amount_inr == 5400000
+
+    extra = _import(client, "pfms-csv", header + "P-3,921,1,1,UTR3,SETTLED\n")
+    assert extra["records_quarantined"] == 1
+    assert _import(client, "pfms-csv", header + "P-4,921,1,1,,SETTLED\n")["records_rejected"] == 1
+    _import(client, "pfms-csv", header + "P-2,921,3400000,3400000,UTR2,FAILED\n")
+    assert _parcel("921").disbursed_amount_inr == 2000000
+
+
+def test_seeded_paid_totals_match_payments(client: TestClient):
+    with SessionLocal() as db:
+        for parcel in db.query(Parcel).filter(Parcel.disbursed_amount_inr > 0):
+            settled = db.query(Payment).filter(Payment.parcel_id == parcel.id, Payment.status == "SETTLED")
+            assert sum(p.disbursed_amount_inr for p in settled) == pytest.approx(parcel.disbursed_amount_inr)
+
+
+def test_production_startup_creates_the_first_admin(tmp_path):
+    def start(**extra):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("DHARTI_BOOTSTRAP")}
+        env.update(ENV_MODE="production", DATABASE_URL="", DHARTI_DB_URL="", **extra)
+        return subprocess.run(
+            [sys.executable, "-c", code], cwd=ROOT, env=env, capture_output=True, text=True, timeout=60
+        )
+
+    # Production refuses to run on a throwaway SQLite file.
+    code = "from backend.config import settings; settings.validate()"
+    assert "PostgreSQL" in start().stderr
+
+    code = (
+        "from backend.db.models import Base, User; from backend.db.session import SessionLocal, engine, init_db\n"
+        "from backend.db.seed import ensure_bootstrap_admin\n"
+        "init_db(); db = SessionLocal(); ensure_bootstrap_admin(db); ensure_bootstrap_admin(db)\n"
+        "print([(u.email, u.role) for u in db.query(User)])"
+    )
+    url = f"sqlite:///{(tmp_path / 'prod.db').as_posix()}"
+    code = f"import os; os.environ['DHARTI_DB_URL'] = {url!r}\n" + code
+    assert "DHARTI_BOOTSTRAP_ADMIN_EMAIL" in start().stderr
+    ok = start(DHARTI_BOOTSTRAP_ADMIN_EMAIL="first@example.org", DHARTI_BOOTSTRAP_ADMIN_PASSWORD="long-enough-pass")
+    assert ok.stdout.strip() == "[('first@example.org', 'ADMIN')]", ok.stderr
+
+
+@pytest.mark.skipif(engine.dialect.name != "postgresql", reason="needs PostGIS")
+def test_postgis_column_follows_the_stored_boundary(client: TestClient):
+    with SessionLocal() as db:
+        mismatched = db.execute(
+            text("SELECT count(*) FROM parcels WHERE geometry_wkt IS NOT NULL AND ST_IsEmpty(geom) IS NOT FALSE")
+        ).scalar()
+        measured, stored = db.execute(
+            text("SELECT ST_Area(geom::geography), polygon_area_sqm FROM parcels WHERE survey_number = 'G-1'")
+        ).one()
+    assert mismatched == 0
+    assert measured == pytest.approx(stored, rel=1e-6)

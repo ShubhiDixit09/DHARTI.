@@ -120,6 +120,27 @@ const sampleCsv = window.liveDataConnector.generateSampleCsvTemplate();
 const parsedResult = window.liveDataConnector.normalizeAndIngestPayload(sampleCsv, 'csv', 'SampleUploadTest');
 console.log('   Result: CSV parsed and ingested in ' + (Date.now() - t7) + 'ms (' + parsedResult.parcelsCount + ' parcels)');
 
+console.log('9. Testing that uploads never invent land or payment data...');
+const assert = require('assert');
+const sampleParcels = parsedResult.parcels;
+assert.strictEqual(sampleParcels.length, 5);
+assert.strictEqual(sampleParcels[0].survey_number, '101/1');
+assert.strictEqual(sampleParcels[0].state, 'ConstructionReady');
+assert(sampleParcels.every(p => p.bank_utr === null && p.ulpin === null && p.disbursed_amount_inr === 0));
+const sparse = window.liveDataConnector.normalizeAndIngestPayload(
+  'Survey_No,Area_Ha,Chainage_Start_Km,Chainage_End_Km,Status\n7/1,1.5,0,1,whatever\n7/2,,1,2,Notified\n', 'csv', 'SparseUpload'
+);
+assert.strictEqual(sparse.parcelsCount, 1);
+assert.strictEqual(sparse.skippedCount, 1);
+assert.strictEqual(sparse.parcels[0].polygon_area_sqm, 15000);
+assert.strictEqual(sparse.parcels[0].state, 'Candidate');
+assert.strictEqual(sparse.parcels[0].owner_name, null);
+assert.strictEqual(sparse.parcels[0].boundary_wkt, null);
+const geoParcel = window.liveDataConnector.parseGeoJson({ type: 'Feature', properties: { survey_number: '8' }, geometry: {
+  type: 'Polygon', coordinates: [[[77, 13], [77.001, 13], [77.001, 13.001], [77, 13.001], [77, 13]]] } })[0];
+assert(Math.abs(geoParcel.polygon_area_sqm - 12000) < 120, 'area ' + geoParcel.polygon_area_sqm);
+console.log('   Result: missing values stay empty and incomplete rows are skipped');
+
 console.log('\n============================================================');
 console.log('🎉 100% OF BUTTONS, FLOWS & WORKFLOW APIS RUN WITH ZERO DELAY!');
 console.log('============================================================\n');

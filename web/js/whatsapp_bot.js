@@ -506,7 +506,7 @@ class WhatsAppKisanBot {
 
       const replyHtml = `
         <strong>${icon} सर्वे नं. ${p.survey_no} (${p.village}, ${p.taluk}, ${p.district}):</strong><br><br>
-        • <strong>खातेदार / स्वामी:</strong> ${p.owner_name}<br>
+        • <strong>खातेदार / स्वामी:</strong> ${p.owner_name || "Not provided"}<br>
         • <strong>कुल स्वीकृत मुआवजा:</strong> <strong>${p.award_amount}</strong><br>
         • <strong>PFMS DBT स्थिति:</strong> ${p.pfms_status}<br>
         • <strong>बैंक क्रेडिट:</strong> ${p.bank_credit}<br>

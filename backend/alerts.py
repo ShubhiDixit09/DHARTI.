@@ -24,6 +24,7 @@ from backend.db.models import (
     NotificationQueue,
     ObjectionGrievance,
     Parcel,
+    Project,
     Proposal,
 )
 
@@ -81,6 +82,11 @@ def scan_statutory_alerts(db: Session) -> Dict[str, int]:
     """Scans live DB tables for statutory deadlines, holds, and safeguard gaps."""
     now = datetime.now(timezone.utc)
     created = 0
+    # Alerts are filtered by district, so each one needs its project's location.
+    places = {
+        pid: {"state": st, "district": dist}
+        for pid, st, dist in db.query(Project.project_id, Project.state, Project.district)
+    }
 
     # 1. Proposal statutory deadlines
     proposals: List[Proposal] = db.query(Proposal).filter(Proposal.status.in_(["IN_PROGRESS", "SENT_BACK"])).all()
@@ -138,19 +144,21 @@ def scan_statutory_alerts(db: Session) -> Dict[str, int]:
                 entity_type="OBJECTION",
                 entity_id=ob.docket_ref,
                 project_id=ob.project_id,
+                **places.get(ob.project_id, {}),
             ):
                 created += 1
 
     # 3. Court stays & unpaid compensation
     for parcel in db.query(Parcel).all():
         if parcel.has_court_stay:
+            where = f" ({parcel.chainage_start_km}-{parcel.chainage_end_km} km)" if parcel.chainage_start_km is not None else ""
             if _ensure_alert(
                 db,
                 dedup_key=f"COURT_STAY:{parcel.parcel_code}",
                 alert_type="COURT_STAY",
                 severity="CRITICAL",
                 title=f"Active court stay on {parcel.parcel_code}",
-                message=f"Survey {parcel.survey_number} ({parcel.chainage_start_km}-{parcel.chainage_end_km} km) blocked by stay order {parcel.stay_case_ref or 'pending'}.",
+                message=f"Survey {parcel.survey_number}{where} blocked by stay order {parcel.stay_case_ref or 'pending'}.",
                 entity_type="PARCEL",
                 entity_id=parcel.parcel_code,
                 project_id=parcel.project_id,
@@ -197,6 +205,7 @@ def scan_statutory_alerts(db: Session) -> Dict[str, int]:
             entity_type="HOUSEHOLD",
             entity_id=hh.household_code,
             project_id=hh.project_id,
+            **places.get(hh.project_id, {}),
         ):
             created += 1
 
@@ -212,6 +221,7 @@ def scan_statutory_alerts(db: Session) -> Dict[str, int]:
             entity_type="FIELD_SURVEY",
             entity_id=sv.client_uuid,
             project_id=sv.project_id,
+            **places.get(sv.project_id, {}),
         ):
             created += 1
 

@@ -39,7 +39,7 @@ WORKFLOW_DEFINITIONS: Dict[str, List[StageSpec]] = {
         StageSpec("SEC19_DECLARATION", "Sec 19 Final Declaration", 4, ("STATE_REVENUE", "DISTRICT_COLLECTOR", "ADMIN"), 365, "RFCTLARR Sec 19(1)"),
         StageSpec("SEC23_AWARD", "Sec 23 Enquiry & Award", 4, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 365, "RFCTLARR Sec 23 & 26-30"),
         StageSpec("SEC31_RNR", "Sec 31 R&R Award & Families Mapped", 4, ("REHAB_OFFICER", "DISTRICT_COLLECTOR", "ADMIN"), 90, "RFCTLARR Sec 31 & 2nd Sch"),
-        StageSpec("SEC38_PAYMENT", "Sec 38 Compensation Deposit", 5, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 60, "RFCTLARR Sec 37-38"),
+        StageSpec("SEC38_PAYMENT", "Sec 38 Compensation Deposit", 5, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 90, "RFCTLARR Sec 37-38"),
         StageSpec("POSSESSION", "Physical Possession Handover", 5, ("DISTRICT_COLLECTOR", "CALA", "ADMIN"), 30, "RFCTLARR Sec 38(1)"),
         StageSpec("CLOSED", "Acquisition Closed & Mutated", 5, ("STATE_REVENUE", "DISTRICT_COLLECTOR", "ADMIN"), None, "Mutation & Audit Closure"),
     ],

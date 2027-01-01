@@ -575,7 +575,7 @@ class AppController {
     tbody.innerHTML = parcels.map(p => `
       <tr class="${p.parcel_id === this.selectedParcelId ? 'table-active-row' : ''}" onclick="window.app.selectParcel(${p.parcel_id})">
         <td><b>P-${p.parcel_id}</b></td>
-        <td><code>${p.ulpin}</code></td>
+        <td><code>${p.ulpin || "Not provided"}</code></td>
         <td>Sy ${p.survey_number}/${p.sub_division}</td>
         <td>KM ${p.chainage_start_km} &rarr; ${p.chainage_end_km}</td>
         <td>₹${(p.disbursed_amount_inr / 1e7).toFixed(2)} Cr</td>
@@ -600,8 +600,8 @@ class AppController {
     if (!p) return;
 
     this.setText("insp-parcel-id", `Parcel P-${p.parcel_id} (Survey ${p.survey_number}/${p.sub_division})`);
-    this.setText("insp-ulpin", p.ulpin);
-    this.setText("insp-owner", p.owner_name);
+    this.setText("insp-ulpin", p.ulpin || "Not provided");
+    this.setText("insp-owner", p.owner_name || "Not provided");
     this.setText("insp-chainage", `KM ${p.chainage_start_km} - KM ${p.chainage_end_km} (${(p.chainage_end_km - p.chainage_start_km).toFixed(1)} km)`);
     this.setText("insp-state", p.state);
     const polyArea = (p.polygon_area_sqm || p.area_sqm || 10000).toLocaleString();
@@ -838,43 +838,16 @@ class AppController {
   syncIngestedCorridor(metadata = {}, parcels = []) {
     if (!parcels || !parcels.length) return;
 
-    // Synthesize valid boundary WKT polygons if not provided
+    // Values the source does not provide stay empty; they are never filled with examples.
     parcels.forEach((p, idx) => {
-      if (!p.boundary_wkt || !p.boundary_wkt.includes("POLYGON")) {
-        const baseLat = 13.20 + (idx * 0.02);
-        const baseLon = 77.70 + (idx * 0.03);
-        p.boundary_wkt = "POLYGON((" + baseLon.toFixed(4) + " " + baseLat.toFixed(4) + ", " + (baseLon + 0.02).toFixed(4) + " " + (baseLat + 0.015).toFixed(4) + ", " + (baseLon + 0.022).toFixed(4) + " " + (baseLat + 0.013).toFixed(4) + ", " + (baseLon + 0.002).toFixed(4) + " " + (baseLat - 0.002).toFixed(4) + ", " + baseLon.toFixed(4) + " " + baseLat.toFixed(4) + "))";
-      }
-      if (typeof p.parcel_id === "undefined") {
-        p.parcel_id = idx + 1;
-      }
-      if (typeof p.polygon_area_sqm === "undefined") {
-        p.polygon_area_sqm = Number(p.area_sqm || p.acquired_area_sqm || 10000);
-      }
-      if (typeof p.ror_area_sqm === "undefined") {
-        p.ror_area_sqm = p.polygon_area_sqm;
-      }
-      if (typeof p.survey_number === "undefined") {
-        p.survey_number = String(p.parcel_id || (idx + 101));
-      }
-      if (typeof p.sub_division === "undefined") {
-        p.sub_division = "1";
-      }
-      if (typeof p.ulpin === "undefined") {
-        p.ulpin = "IN" + String(idx + 101).padStart(12, "0");
-      }
-      if (typeof p.owner_name === "undefined") {
-        p.owner_name = "Landholder " + (idx + 1);
-      }
-      if (typeof p.sanctioned_amount_inr === "undefined") {
-        p.sanctioned_amount_inr = 25000000;
-      }
-      if (typeof p.disbursed_amount_inr === "undefined") {
-        p.disbursed_amount_inr = p.court_stay ? 0 : p.sanctioned_amount_inr;
-      }
-      if (!p.state) {
-        p.state = p.court_stay ? "InjunctionImposed" : "ConstructionReady";
-      }
+      if (p.parcel_id === undefined) p.parcel_id = idx + 1;
+      if (p.polygon_area_sqm === undefined) p.polygon_area_sqm = Number(p.area_sqm || p.acquired_area_sqm) || 0;
+      if (p.ror_area_sqm === undefined) p.ror_area_sqm = p.polygon_area_sqm;
+      if (p.survey_number === undefined) p.survey_number = String(p.parcel_id);
+      if (p.sub_division === undefined) p.sub_division = "1";
+      if (p.sanctioned_amount_inr === undefined) p.sanctioned_amount_inr = 0;
+      if (p.disbursed_amount_inr === undefined) p.disbursed_amount_inr = 0;
+      if (!p.state) p.state = p.court_stay ? "InjunctionImposed" : "Candidate";
     });
 
     const maxEndKm = Math.max(...parcels.map(p => Number(p.chainage_end_km) || 0), 10.0);
@@ -893,7 +866,7 @@ class AppController {
         alignment_length_km: alignmentLengthKm,
         corridor_length_km: alignmentLengthKm,
         source_label: sourceLabel,
-        statutory_act: "RFCTLARR Act, 2013 / Live Verified Ingestion"
+        statutory_act: metadata.statutory_act || "RFCTLARR Act, 2013"
       };
       if (typeof window.dataStore.appendAudit === "function") {
         window.dataStore.appendAudit(
@@ -917,21 +890,21 @@ class AppController {
       clearance_status: parcels.some(p => p.court_stay) ? "UNDER_PROCESS" : "APPROVED",
       proposal_no: metadata.proposal_no || "FC/DHARTI/2026/INGEST",
       diversion_area_ha: parcels.reduce((sum, p) => sum + (Number(p.polygon_area_sqm) || 10000), 0) / 10000,
-      fc_sha256: metadata.sha256 || "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      fc_sha256: metadata.sha256 || "Not computed",
       fc_drive_file_id: "DRIVE_INGESTED_" + projectId,
       fc_drive_url: "#",
       gazette_no: metadata.gazette_no || "SO-INGEST-2026",
       gazette_type: "3D",
       acquired_area_ha: parcels.reduce((sum, p) => sum + (Number(p.polygon_area_sqm) || 10000), 0) / 10000,
-      gz_sha256: metadata.sha256 || "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      gz_sha256: metadata.sha256 || "Not computed",
       gz_drive_file_id: "DRIVE_GAZETTE_" + projectId,
       gz_drive_url: "#",
       evidence_gate_decision: parcels.some(p => p.state === "Quarantined") ? "QUARANTINED" : "ACCEPTED",
       geolocation: {
         latitude: parcels[0].latitude || 23.02,
         longitude: parcels[0].longitude || 73.07,
-        gps_accuracy_meters: 0.15,
-        surveyor_officer: "DHARTI Autonomous Ingestion Client",
+        gps_accuracy_meters: null,
+        surveyor_officer: "Not recorded (uploaded file)",
         chainage_start_km: 0.0,
         chainage_end_km: alignmentLengthKm
       }
@@ -1044,7 +1017,7 @@ class AppController {
     const targetParcelId = firstBottleneck ? (firstBottleneck.parcel_id || 101) : (parcels[0] ? parcels[0].parcel_id : 101);
     const targetSurveyNo = firstBottleneck ? ((firstBottleneck.survey_number || firstBottleneck.parcel_id) + "/" + (firstBottleneck.sub_division || "1")) : (parcels[0] ? ((parcels[0].survey_number || parcels[0].parcel_id) + "/" + (parcels[0].sub_division || "1")) : "101/1");
     const sourceLabel = project.source_label || "Active Cadastral Corridor";
-    const shaSeal = project.sha256 ? project.sha256.substring(0, 16) : (project.fc_sha256 ? project.fc_sha256.substring(0, 16) : "8f9a2b1c4e7d3f0a");
+    const shaSeal = project.sha256 ? project.sha256.substring(0, 16) : (project.fc_sha256 ? project.fc_sha256.substring(0, 16) : "Not computed");
 
     const isHindi = document.documentElement.lang === 'hi' || (window.i18n && window.i18n.currentLang === 'hi');
 
@@ -1165,15 +1138,6 @@ class AppController {
     try {
       const parsed = JSON.parse(textarea.value.trim());
       if (parsed.parcels && Array.isArray(parsed.parcels)) {
-        // Synthesize valid boundary WKT polygons if not provided
-        parsed.parcels.forEach((p, idx) => {
-          if (!p.boundary_wkt || !p.boundary_wkt.includes("POLYGON")) {
-            const baseLat = 13.20 + (idx * 0.02);
-            const baseLon = 77.70 + (idx * 0.03);
-            p.boundary_wkt = `POLYGON((${baseLon.toFixed(4)} ${baseLat.toFixed(4)}, ${(baseLon + 0.02).toFixed(4)} ${(baseLat + 0.015).toFixed(4)}, ${(baseLon + 0.022).toFixed(4)} ${(baseLat + 0.013).toFixed(4)}, ${(baseLon + 0.002).toFixed(4)} ${(baseLat - 0.002).toFixed(4)}, ${baseLon.toFixed(4)} ${baseLat.toFixed(4)}))`;
-          }
-        });
-
         window.dataStore.parcels = parsed.parcels;
         if (parsed.alignment_length_km) {
           window.dataStore.project.alignment_length_km = parsed.alignment_length_km;
@@ -1336,7 +1300,7 @@ class AppController {
     try {
       if (window.liveDataConnector) {
         const res = await window.liveDataConnector.fetchGoogleDrive(url);
-        this.showNotification(`✅ Successfully ingested ${res.parcelsCount} parcels from Google Drive (SHA-256: ${res.sha256.slice(0, 16)}...)!`, "success");
+        this.showNotification(`✅ Successfully ingested ${res.parcelsCount} parcels from Google Drive!`, "success");
       }
     } catch (e) {
       this.showNotification(`Google Drive Ingestion: ${e.message}`, "danger");
@@ -1363,7 +1327,7 @@ class AppController {
     try {
       if (window.liveDataConnector) {
         const res = await window.liveDataConnector.fetchRestApi(endpoint, apiKey, authType, method);
-        this.showNotification(`✅ Ingested ${res.parcelsCount} parcels via Live API (Latency: ${res.latencyMs || 0}ms, SHA-256: ${res.sha256.slice(0, 16)}...)!`, "success");
+        this.showNotification(`✅ Ingested ${res.parcelsCount} parcels via Live API (Latency: ${res.latencyMs || 0}ms)!`, "success");
       }
     } catch (e) {
       this.showNotification(`Live API Error: ${e.message}`, "danger");

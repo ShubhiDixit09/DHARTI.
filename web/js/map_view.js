@@ -589,6 +589,7 @@ class MapView {
   }
 
   parseWKT(wktString) {
+    if (!wktString) return [];
     const coordsMatch = wktString.match(/\(\((.*?)\)\)/);
     if (!coordsMatch || !coordsMatch[1]) return [];
 
@@ -730,7 +731,7 @@ class MapView {
         </div>
         <div class="popup-body">
           <p><b>ULPIN:</b> <code>${p.ulpin}</code></p>
-          <p><b>Owner:</b> ${p.owner_name}</p>
+          <p><b>Owner:</b> ${p.owner_name || "Not provided"}</p>
           <p><b>Chainage:</b> KM ${p.chainage_start_km} &rarr; KM ${p.chainage_end_km}</p>
           <p><b>Disbursement:</b> ₹${(p.disbursed_amount_inr / 1e7).toFixed(2)} Cr / ₹${(p.sanctioned_amount_inr / 1e7).toFixed(2)} Cr</p>
           ${roleBody}

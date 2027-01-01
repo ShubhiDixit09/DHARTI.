@@ -8,9 +8,12 @@ version history recorded in PostgreSQL / SQLite.
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
 import os
 import re
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -20,22 +23,49 @@ from backend.audit import append_audit_event
 from backend.config import settings
 from backend.db.models import Document, DocumentVersion, User
 
-ALLOWED_MIME_TYPES = {
-    "application/pdf",
-    "application/json",
-    "application/geo+json",
-    "application/vnd.google-earth.kml+xml",
-    "text/csv",
-    "text/plain",
-    "image/jpeg",
-    "image/png",
-    "image/webp",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+# Stored type comes from the extension, and the content must match it. The type sent by
+# the browser is ignored because the uploader controls it.
+MIME_BY_EXTENSION = {
+    ".pdf": "application/pdf",
+    ".json": "application/json",
+    ".geojson": "application/geo+json",
+    ".kml": "application/vnd.google-earth.kml+xml",
+    ".csv": "text/csv",
+    ".txt": "text/plain",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 }
 
-ALLOWED_EXTENSIONS = {
-    ".pdf", ".json", ".geojson", ".kml", ".csv", ".txt", ".jpg", ".jpeg", ".png", ".webp", ".xlsx",
-}
+
+logger = logging.getLogger("dharti.vault")
+
+
+class VaultUnavailableError(RuntimeError):
+    """Raised when uploads could not be stored durably."""
+
+
+def content_matches_extension(content: bytes, ext: str) -> bool:
+    if ext == ".pdf":
+        return b"%PDF-" in content[:1024]
+    if ext in (".jpg", ".jpeg"):
+        return content.startswith(b"\xff\xd8\xff")
+    if ext == ".png":
+        return content.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext == ".webp":
+        return content[:4] == b"RIFF" and content[8:12] == b"WEBP"
+    if ext == ".xlsx":
+        return content.startswith(b"PK\x03\x04")
+    if b"\x00" in content:
+        return False
+    if ext in (".json", ".geojson"):
+        try:
+            json.loads(content.decode("utf-8-sig"))
+        except ValueError:
+            return False
+    return True
 
 
 def sanitize_filename(name: str) -> str:
@@ -54,23 +84,42 @@ def _local_object_path(sha256_hex: str) -> Path:
     return target
 
 
-def _store_bytes(content: bytes, sha256_hex: str) -> Tuple[str, str]:
-    backend = settings.vault_backend
-    if backend == "s3" and settings.s3_bucket:
-        import boto3  # optional dependency for production S3/MeghRaj
+def _s3_client():
+    import boto3
 
-        client = boto3.client(
-            "s3",
-            region_name=settings.s3_region,
-            endpoint_url=settings.s3_endpoint_url or None,
-        )
+    return boto3.client(
+        "s3",
+        region_name=settings.s3_region,
+        endpoint_url=settings.s3_endpoint_url or None,
+        aws_access_key_id=settings.s3_access_key_id or None,
+        aws_secret_access_key=settings.s3_secret_access_key or None,
+    )
+
+
+@contextmanager
+def _s3_errors():
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    try:
+        yield
+    except (BotoCoreError, ClientError) as exc:
+        logger.error("Document storage request failed: %s", exc)
+        raise VaultUnavailableError("Document storage did not respond correctly. Please try again later.") from exc
+
+
+def _store_bytes(content: bytes, sha256_hex: str) -> Tuple[str, str]:
+    if settings.vault_problem:
+        raise VaultUnavailableError(f"Document storage is not ready: {settings.vault_problem}")
+    if settings.vault_backend == "s3":
+        client = _s3_client()
         key = f"dharti-vault/{sha256_hex[:2]}/{sha256_hex}"
-        client.put_object(
-            Bucket=settings.s3_bucket,
-            Key=key,
-            Body=content,
-            Metadata={"sha256": sha256_hex, "region": settings.s3_region},
-        )
+        with _s3_errors():
+            client.put_object(
+                Bucket=settings.s3_bucket,
+                Key=key,
+                Body=content,
+                Metadata={"sha256": sha256_hex, "region": settings.s3_region},
+            )
         return "s3", key
 
     # Default: content-addressed immutable local vault (deduplicates identical hashes)
@@ -85,16 +134,10 @@ def _store_bytes(content: bytes, sha256_hex: str) -> Tuple[str, str]:
 
 
 def _read_bytes(storage_backend: str, object_key: str, expected_sha256: str) -> bytes:
-    if storage_backend == "s3" and settings.s3_bucket:
-        import boto3
-
-        client = boto3.client(
-            "s3",
-            region_name=settings.s3_region,
-            endpoint_url=settings.s3_endpoint_url or None,
-        )
-        obj = client.get_object(Bucket=settings.s3_bucket, Key=object_key)
-        data = obj["Body"].read()
+    if storage_backend == "s3":
+        with _s3_errors():
+            obj = _s3_client().get_object(Bucket=settings.s3_bucket, Key=object_key)
+            data = obj["Body"].read()
     else:
         target = _local_object_path(expected_sha256)
         if not target.exists():
@@ -111,7 +154,6 @@ def store_document_version(
     db: Session,
     *,
     filename: str,
-    mime_type: str,
     content: bytes,
     title: str,
     doc_type: str,
@@ -131,18 +173,24 @@ def store_document_version(
 
     safe_name = sanitize_filename(filename)
     ext = Path(safe_name).suffix.lower()
-    if ext not in ALLOWED_EXTENSIONS:
-        raise ValueError(f"Unsupported file extension '{ext}'. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}")
-
-    clean_mime = (mime_type or "application/octet-stream").split(";")[0].strip().lower()
-    if clean_mime not in ALLOWED_MIME_TYPES:
-        raise ValueError(f"Unsupported MIME type '{clean_mime}'.")
+    if ext not in MIME_BY_EXTENSION:
+        raise ValueError(f"Unsupported file extension '{ext}'. Allowed: {', '.join(sorted(MIME_BY_EXTENSION))}")
+    if not content_matches_extension(content, ext):
+        raise ValueError(f"File content does not match its '{ext}' extension.")
+    clean_mime = MIME_BY_EXTENSION[ext]
 
     sha256_hex = hashlib.sha256(content).hexdigest()
     storage_backend, object_key = _store_bytes(content, sha256_hex)
 
     if existing_doc_uid:
-        doc = db.query(Document).filter(Document.doc_uid == existing_doc_uid).first()
+        # Row lock: two simultaneous uploads must not claim the same version number.
+        doc = (
+            db.query(Document)
+            .filter(Document.doc_uid == existing_doc_uid)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
         if not doc:
             raise FileNotFoundError(f"Document '{existing_doc_uid}' not found.")
         next_version = doc.current_version + 1

@@ -193,15 +193,16 @@ class Parcel(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.project_id", ondelete="CASCADE"), nullable=False, index=True)
     parcel_code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
-    ulpin: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
+    # NULL when the source file carries no ULPIN or chainage; these are never invented.
+    ulpin: Mapped[Optional[str]] = mapped_column(String(32), unique=True, nullable=True, index=True)
     state: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     district: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     taluk: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     village: Mapped[str] = mapped_column(String(128), nullable=False, default="")
     survey_number: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     sub_division: Mapped[str] = mapped_column(String(32), nullable=False, default="")
-    chainage_start_km: Mapped[float] = mapped_column(Float, nullable=False)
-    chainage_end_km: Mapped[float] = mapped_column(Float, nullable=False)
+    chainage_start_km: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    chainage_end_km: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     carriageway_side: Mapped[str] = mapped_column(String(16), nullable=False, default="FULL")  # LEFT, RIGHT, FULL
     polygon_area_sqm: Mapped[float] = mapped_column(Float, nullable=False)
     ror_area_sqm: Mapped[float] = mapped_column(Float, nullable=False)
@@ -505,3 +506,17 @@ class AuditLogEntry(Base):
     previous_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     entry_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class AuditHead(Base):
+    """Single row holding the tip of the audit chain.
+
+    Updating it takes a row lock, which serializes writers, and comparing it with
+    the log exposes deletion of the newest entries.
+    """
+
+    __tablename__ = "audit_head"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    last_sequence_no: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_entry_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")

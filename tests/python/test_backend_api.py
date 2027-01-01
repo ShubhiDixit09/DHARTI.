@@ -25,7 +25,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from shapely.geometry import Polygon
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
 
 # Configure isolated temporary SQLite database and vault before importing backend
@@ -51,9 +51,9 @@ from backend import alerts  # noqa: E402
 from backend.alerts import scan_statutory_alerts  # noqa: E402
 from backend.audit import verify_audit_chain  # noqa: E402
 from backend.config import settings  # noqa: E402
-from backend.db.models import Alert, AuditLogEntry, NotificationQueue, Parcel, Payment  # noqa: E402
+from backend.db.models import Alert, AuditLogEntry, CitizenGrievance, NotificationQueue, Parcel, Payment  # noqa: E402
 from backend.db.seed import seed_database  # noqa: E402
-from backend.db.session import SessionLocal, engine, init_db  # noqa: E402
+from backend.db.session import REQUEST_CONNECTIONS, SessionLocal, engine, init_db  # noqa: E402
 from backend.imports import polygon_area_sqm  # noqa: E402
 from backend.lifecycle import IST, add_months  # noqa: E402
 from backend.main import app  # noqa: E402
@@ -472,8 +472,25 @@ def test_simultaneous_logins_keep_the_audit_chain_intact(client: TestClient):
             "/api/auth/login", json={"email": "admin@dharti.local", "password": "TestAdmin#2026"}
         ).status_code
 
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        assert set(pool.map(login, range(30))) == {200}
+    in_use, peak = set(), []
+
+    def checkout(_conn, record, _proxy):
+        in_use.add(id(record))
+        peak.append(len(in_use))
+
+    def checkin(_conn, record):
+        in_use.discard(id(record))
+
+    event.listen(engine, "checkout", checkout)
+    event.listen(engine, "checkin", checkin)
+    try:
+        with ThreadPoolExecutor(max_workers=60) as pool:
+            assert set(pool.map(login, range(60))) == {200}
+    finally:
+        event.remove(engine, "checkout", checkout)
+        event.remove(engine, "checkin", checkin)
+    # Requests over the limit wait outside the pool. Waiting inside it takes every worker thread.
+    assert max(peak) <= REQUEST_CONNECTIONS
     with SessionLocal() as db:
         assert verify_audit_chain(db)["valid"] is True
 
@@ -850,6 +867,64 @@ def test_email_api_sends_once_and_retries_after_a_wait(client: TestClient, monke
     assert calls == ["a@example.org"] * 2
 
 
+def test_landowner_grievance_is_answered_and_tracked(client: TestClient):
+    client.cookies.clear()
+    body = {"project_id": "SYN-HWY-KA-001", "survey_number": "118/2A", "applicant_name": "Ramesh", "phone": "+91 98765 43210",
+            "category": "Area mismatch", "description": "The recorded area is smaller than my field."}
+    assert client.post("/api/grievances", json={**body, "phone": "12345"}).status_code == 422
+    assert client.post("/api/grievances", json={**body, "project_id": "NO-SUCH-PROJECT"}).status_code == 404
+    filed = client.post("/api/grievances", json=body)
+    assert filed.status_code == 201 and "phone" not in filed.json() and "applicant_name" not in filed.json()
+    ref = filed.json()["grievance_ref"]
+    track = {"grievance_ref": ref, "phone": "9876543210"}
+    assert client.post("/api/grievances/track", json={**track, "phone": "9876543211"}).status_code == 404
+    assert client.get("/api/grievances").status_code == 401
+
+    def officer(email):
+        headers = _auth_header(_login(client, email, "TestDemo#2026"))
+        client.cookies.clear()
+        return headers
+
+    outsider, collector = officer("cala.bharuch@dharti.local"), officer("collector.blr-rural@dharti.local")
+    answer = {"reply": "The tehsildar will measure it again on Monday.", "status": "RESOLVED"}
+    assert ref not in client.get("/api/grievances", headers=outsider).text
+    assert client.post(f"/api/grievances/{ref}/reply", json=answer, headers=outsider).status_code == 403
+    assert client.get("/api/grievances", headers=collector).json()["grievances"][0]["phone"] == "9876543210"
+
+    with SessionLocal() as db:
+        db.query(CitizenGrievance).filter_by(grievance_ref=ref).update({"due_at": datetime.now(timezone.utc) - timedelta(days=1)})
+        db.commit()
+        scan_statutory_alerts(db)
+        alert = db.query(Alert).filter_by(dedup_key=f"GRIEVANCE:{ref}").one()
+        assert alert.status == "OPEN" and "Ramesh" not in alert.message
+        assert client.post(f"/api/grievances/{ref}/reply", json=answer, headers=collector).status_code == 200
+        assert client.post(f"/api/grievances/{ref}/reply", json=answer, headers=collector).status_code == 409
+        scan_statutory_alerts(db)
+        db.refresh(alert)
+        assert alert.status == "RESOLVED"
+        assert db.query(NotificationQueue).filter_by(channel="SMS_DLT", recipient="9876543210").count() == 1
+    tracked = client.post("/api/grievances/track", json=track).json()
+    assert tracked["status"] == "RESOLVED" and tracked["reply"] == answer["reply"]
+
+
+def test_officer_closes_a_field_survey_conflict(client: TestClient):
+    headers = _auth_header(_login(client, "collector.blr-rural@dharti.local", "TestDemo#2026"))
+    client.cookies.clear()
+    parcel = client.get("/api/projects/SYN-HWY-KA-001/parcels", headers=headers).json()["parcels"][0]
+    survey = {"project_id": "SYN-HWY-KA-001", "parcel_id": parcel["id"], "latitude": 13.2, "longitude": 77.7,
+              "captured_at": "2026-12-01T10:00:00Z"}
+
+    def send(uid, base):
+        return client.post("/api/field-surveys", headers=headers, json={**survey, "client_uuid": uid, "base_updated_at": base}).json()
+
+    assert send("fresh-survey-1", parcel["updated_at"])["sync_status"] == "SYNCED"
+    assert send("stale-survey-1", "2020-01-01T00:00:00Z")["sync_status"] == "CONFLICT"
+    url = "/api/field-surveys/stale-survey-1/resolve"
+    decision = {"decision": "ACCEPTED", "reason": "Checked against the site photo"}
+    assert client.post(url, json=decision, headers=headers).json()["sync_status"] == "ACCEPTED"
+    assert client.post(url, json=decision, headers=headers).status_code == 409
+
+
 def test_seeded_paid_totals_match_payments(client: TestClient):
     with SessionLocal() as db:
         for parcel in db.query(Parcel).filter(Parcel.disbursed_amount_inr > 0):
@@ -870,7 +945,7 @@ def test_production_startup_creates_the_first_admin(tmp_path):
     assert "PostgreSQL" in start().stderr
 
     code = (
-        "from backend.db.models import Base, User; from backend.db.session import SessionLocal, engine, init_db\n"
+        "from backend.db.models import Base, User; from backend.db.session import REQUEST_CONNECTIONS, SessionLocal, engine, init_db\n"
         "from backend.db.seed import ensure_bootstrap_admin\n"
         "init_db(); db = SessionLocal(); ensure_bootstrap_admin(db); ensure_bootstrap_admin(db)\n"
         "print([(u.email, u.role) for u in db.query(User)])"

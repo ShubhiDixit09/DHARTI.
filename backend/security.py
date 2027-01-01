@@ -306,6 +306,9 @@ class SlidingWindowRateLimiter:
         now = time.monotonic()
         cutoff = now - window_seconds
         with self._lock:
+            if len(self._buckets) > 10000:  # forget visitors who left
+                for old in [k for k, b in self._buckets.items() if not b or b[-1] < cutoff]:
+                    del self._buckets[old]
             dq = self._buckets[key]
             while dq and dq[0] < cutoff:
                 dq.popleft()

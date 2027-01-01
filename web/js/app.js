@@ -654,6 +654,10 @@ class AppController {
   renderMISReport() {
     const container = document.getElementById("mis-report-view");
     if (!container) return;
+    if (window.dataStore.isLive) {
+      MISReports.renderLive(container, window.dataStore.project.project_id);
+      return;
+    }
     const pci = PCIEngine.computePCI(window.dataStore.parcels, window.dataStore.project.alignment_length_km);
     container.innerHTML = MISReports.generateReport(window.dataStore, pci);
   }

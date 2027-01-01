@@ -106,6 +106,31 @@ const CASE_FORMS = {
       { name: "handed_over_on", label: "Handed over on", type: "date" },
       { name: "notice_served_on", label: "Notice served on", type: "date", optional: true }
     ]
+  },
+  survey: {
+    title: "Field survey at this spot (works without signal)",
+    fields: [
+      PARCEL_FIELD,
+      { name: "possession_observed", label: "What you see", options: { ENCUMBERED: "Occupied or obstructed", VACANT: "Vacant", CLEARED: "Cleared for construction" } },
+      { name: "measured_area_sqm", label: "Measured area (sqm)", type: "number", optional: true },
+      { name: "remarks", label: "Remarks", optional: true }
+    ]
+  },
+  conflict: {
+    title: "Settle a field survey conflict", path: (_, v) => `/api/field-surveys/${encodeURIComponent(v.client_uuid)}/resolve`,
+    fields: [
+      { name: "client_uuid", label: "Survey", type: "conflict" },
+      { name: "decision", label: "Decision", options: { ACCEPTED: "Keep the survey", REJECTED: "Set it aside" } },
+      { name: "reason", label: "Reason" }
+    ]
+  },
+  grievance: {
+    title: "Reply to a grievance", path: (_, v) => `/api/grievances/${encodeURIComponent(v.grievance_ref)}/reply`,
+    fields: [
+      { name: "grievance_ref", label: "Grievance", type: "grievance" },
+      { name: "reply", label: "Reply to the landowner" },
+      { name: "status", label: "Status", options: { RESOLVED: "Resolved", IN_PROGRESS: "Still being worked on" } }
+    ]
   }
 };
 
@@ -119,6 +144,8 @@ class CaseWorkspace {
     this.data = null;
     this.parcels = [];
     this.households = [];
+    this.surveys = [];
+    this.grievances = [];
   }
 
   async request(path, options = {}) {
@@ -187,9 +214,12 @@ class CaseWorkspace {
         this.request(`${base}/lifecycle`),
         this.request(`${base}/parcels`).then(r => r.parcels)
       ]);
-      // Roles without access to family details still see the rest of the case.
-      this.households = await this.request(`/api/households?project_id=${encodeURIComponent(this.projectId)}`)
-        .then(r => r.households, () => []);
+      // Roles without access to one of these lists still see the rest of the case.
+      const list = name => this.request(`/api/${name}?project_id=${encodeURIComponent(this.projectId)}`).catch(() => ({}));
+      const [families, surveys, grievances] = await Promise.all([list("households"), list("field-surveys"), list("grievances")]);
+      this.households = families.households || [];
+      this.surveys = surveys.surveys || [];
+      this.grievances = grievances.grievances || [];
       this.render();
     } catch (e) {
       document.getElementById("cw-body").innerHTML = "";
@@ -235,6 +265,8 @@ class CaseWorkspace {
       ${table("Court stays", ["Case", "Parcel", "From", "Vacated"], d.court_stays.map(s => [s.case_ref, this.parcelName(s.parcel_id), s.stayed_from, s.vacated_on || "In force"]))}
       ${table("Awards", ["Number", "Parcel", "Date", "Total", "Status"], d.awards.map(a => [a.award_ref, this.parcelName(a.parcel_id), a.award_date, money(a.total_award_inr), a.status]))}
       ${table("Affected families", ["Code", "Head", "Category", "Vulnerable", "Linked to award or R&R"], this.households.map(h => [h.household_code, h.head_name, h.category, h.is_vulnerable ? "Yes" : "No", h.has_award_mapping || h.has_rnr_mapping ? "Yes" : "No"]))}
+      ${table("Grievances", ["Reference", "Survey", "From", "Phone", "About", "Details", "Reply due", "Status"], this.grievances.map(g => [g.grievance_ref, g.survey_number, g.applicant_name, g.phone, g.category, g.description, g.reply_due_on, g.status]))}
+      ${table("Field surveys", ["Parcel", "Seen", "Area (sqm)", "Surveyor", "Date", "Status"], this.surveys.map(s => [this.parcelName(s.parcel_id), s.possession_observed, s.measured_area_sqm, s.surveyor_name, s.captured_at.slice(0, 10), s.sync_status]))}
       ${table("Possession", ["Parcel", "Panchnama", "Date"], d.possession.map(r => [r.parcel_code, r.panchnama_ref, r.handed_over_on]))}`;
   }
 
@@ -243,6 +275,8 @@ class CaseWorkspace {
     if (type === "objection") return this.data.objections.filter(o => ["OPEN", "HEARING"].includes(o.status)).map(o => [o.docket_ref, o.docket_ref]);
     if (type === "stay") return this.data.court_stays.filter(s => !s.vacated_on).map(s => [s.id, s.case_ref]);
     if (type === "household") return this.households.map(h => [h.household_code, h.head_name]);
+    if (type === "conflict") return this.surveys.filter(s => s.sync_status === "CONFLICT").map(s => [s.client_uuid, `${this.parcelName(s.parcel_id)}, ${s.surveyor_name}`]);
+    if (type === "grievance") return this.grievances.filter(g => g.status !== "RESOLVED").map(g => [g.grievance_ref, `${g.grievance_ref}, ${g.applicant_name}`]);
     return null;
   }
 
@@ -279,7 +313,12 @@ class CaseWorkspace {
     button.disabled = true;
     try {
       let done = "Saved.";
-      if (key === "import") done = await this.importFile(formEl);
+      if (key === "survey") {
+        this.message("Reading your location...");
+        done = await this.saveSurvey(this.formValues(key, formEl));
+        formEl.reset();
+        if (!navigator.onLine) return this.message(done);
+      } else if (key === "import") done = await this.importFile(formEl);
       else {
         const values = this.formValues(key, formEl);
         await this.request(CASE_FORMS[key].path(encodeURIComponent(this.projectId), values), { json: values });
@@ -291,6 +330,29 @@ class CaseWorkspace {
     } finally {
       button.disabled = false;
     }
+  }
+
+  /** Stored on the phone first, then sent. Without signal it goes out when the connection returns. */
+  async saveSurvey(values) {
+    const sync = window.DHARTI_FIELD_SYNC;
+    const parcel = this.parcels.find(p => p.parcel_code === values.parcel_code);
+    const spot = await sync.captureGps().catch(() => {
+      throw new Error("Your location could not be read. Allow location access and try again outdoors.");
+    });
+    const saved = await sync.enqueueSurvey({
+      ...spot,
+      project_id: this.projectId,
+      parcel_id: parcel.id,
+      base_updated_at: parcel.updated_at,
+      possession_observed: values.possession_observed,
+      measured_area_sqm: values.measured_area_sqm,
+      remarks: values.remarks
+    });
+    const result = (await sync.flushQueue(window.proposalGateway.authToken)).items.find(i => i.client_uuid === saved.client_uuid);
+    if (result.status === "SYNCED") return "Survey sent.";
+    if (result.status === "CONFLICT") return "Survey sent. The parcel's record changed meanwhile, so the district office will review it.";
+    if (result.status === "REFUSED") throw new Error(result.error);
+    return "Survey saved on this device. It will be sent when the connection returns.";
   }
 
   async importFile(formEl) {

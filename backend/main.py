@@ -22,10 +22,11 @@ import os
 import sys
 import time
 import uuid
+from collections import defaultdict
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
@@ -70,6 +71,8 @@ from backend.db.models import (
 from backend.db.seed import ensure_bootstrap_admin, seed_database
 from backend.db.session import SessionLocal, get_db, init_db
 from backend.imports import import_geojson, import_kml, import_pfms_csv, import_ror_csv
+from backend.grievance_api import router as grievance_router
+from backend.lifecycle import as_utc
 from backend.lifecycle_api import authorized_project, router as lifecycle_router
 from backend.reports import compute_mis_summary, render_mis_csv, render_mis_pdf
 from backend.security import (
@@ -266,6 +269,11 @@ class FieldSurveySyncItem(BaseModel):
     photo_document_id: Optional[int] = None
 
 
+class FieldSurveyDecision(BaseModel):
+    decision: Literal["ACCEPTED", "REJECTED"]
+    reason: str = Field(min_length=3, max_length=1000)
+
+
 class NotificationEnqueueRequest(BaseModel):
     channel: str
     recipient: str
@@ -290,8 +298,20 @@ def _in_project_jurisdiction(user: User):
     return jurisdiction_clause(user, state=Project.state, district=Project.district, project_id=Project.project_id)
 
 
+def _by_key(rows, key: str) -> Dict[int, list]:
+    """Groups child rows by their parent's id, so a list needs one query and not one per parent."""
+    grouped: Dict[int, list] = defaultdict(list)
+    for row in rows:
+        grouped[getattr(row, key)].append(row)
+    return grouped
+
+
 def _serialize_project(db: Session, p: Project) -> Dict[str, Any]:
-    parcels = db.query(Parcel).filter(Parcel.project_id == p.project_id).all()
+    parcels = (
+        db.query(Parcel.id, Parcel.chainage_start_km, Parcel.chainage_end_km, Parcel.state_status, Parcel.has_court_stay)
+        .filter(Parcel.project_id == p.project_id)
+        .all()
+    )
     intervals = [
         (pa.id, pa.chainage_start_km, pa.chainage_end_km, 1 if pa.state_status in ("ConstructionReady", "PossessionHandedOver") else 0)
         for pa in parcels
@@ -555,6 +575,7 @@ def register_user(
 
 
 app.include_router(lifecycle_router)
+app.include_router(grievance_router)
 
 
 # ---------------------------------------------------------------------------
@@ -594,9 +615,13 @@ def get_project_parcels(
     parcels = db.query(Parcel).filter(Parcel.project_id == project_id).order_by(Parcel.chainage_start_km.asc()).all()
     # Landowner details are personal data: shown to responsible officials only.
     show_owners = bool(user and user.role in PERSONAL_DATA_ROLES)
+    owners_of = _by_key(
+        db.query(ParcelOwner).join(Parcel, Parcel.id == ParcelOwner.parcel_id).filter(Parcel.project_id == project_id),
+        "parcel_id",
+    )
     out = []
     for pa in parcels:
-        owners = db.query(ParcelOwner).filter(ParcelOwner.parcel_id == pa.id).all()
+        owners = owners_of.get(pa.id, [])
         out.append(
             {
                 "id": pa.id,
@@ -622,6 +647,7 @@ def get_project_parcels(
                 "possession_status": pa.possession_status,
                 "data_origin": pa.data_origin,
                 "is_synthetic": pa.is_synthetic,
+                "updated_at": as_utc(pa.updated_at).isoformat(),
                 "owner_count": len(owners),
                 "owners": [
                     {
@@ -636,7 +662,8 @@ def get_project_parcels(
                 ],
             }
         )
-    return {"project_id": project_id, "parcels": out, "count": len(out)}
+    # Sent as is: FastAPI's own conversion takes longer than the query on a large project.
+    return JSONResponse({"project_id": project_id, "parcels": out, "count": len(out)})
 
 
 @app.get("/api/parcels")
@@ -686,9 +713,12 @@ def list_households(
     if project_id:
         q = q.filter(Household.project_id == project_id)
     hhs = q.all()
+    entitlements_of = _by_key(
+        db.query(RnREntitlement).filter(RnREntitlement.household_id.in_(q.with_entities(Household.id))), "household_id"
+    )
     out = []
     for h in hhs:
-        ents = db.query(RnREntitlement).filter(RnREntitlement.household_id == h.id).all()
+        ents = entitlements_of.get(h.id, [])
         out.append(
             {
                 "household_code": h.household_code,
@@ -1378,6 +1408,37 @@ def sync_field_survey(
     return {"idempotent_replay": False, "id": sv.id, "client_uuid": sv.client_uuid, "sync_status": sv.sync_status, "conflict_reason": sv.conflict_reason}
 
 
+@app.post("/api/field-surveys/{client_uuid}/resolve")
+def resolve_field_survey(
+    client_uuid: str,
+    payload: FieldSurveyDecision,
+    request: Request,
+    user: User = Depends(require_roles(("CALA", "DISTRICT_COLLECTOR"))),
+    db: Session = Depends(get_db),
+):
+    """Closes a sync conflict: keep the survey as evidence, or set it aside. The parcel itself is not changed."""
+    sv = db.query(FieldSurvey).filter(FieldSurvey.client_uuid == client_uuid).with_for_update().first()
+    if not sv:
+        raise HTTPException(status_code=404, detail="Field survey not found.")
+    authorized_project(db, user, sv.project_id)
+    if sv.sync_status != "CONFLICT":
+        raise HTTPException(status_code=409, detail="This survey has no open conflict.")
+    sv.sync_status = payload.decision
+    append_audit_event(
+        db,
+        actor_user_id=user.id,
+        actor_email=user.email,
+        actor_role=user.role,
+        action=f"FIELD_SURVEY_{payload.decision}",
+        entity_type="FIELD_SURVEY",
+        entity_id=client_uuid,
+        ip_address=client_ip(request),
+        details={"reason": payload.reason},
+    )
+    db.commit()
+    return {"client_uuid": client_uuid, "sync_status": sv.sync_status}
+
+
 @app.get("/api/field-surveys")
 def list_field_surveys(project_id: Optional[str] = None, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     q = (
@@ -1400,6 +1461,8 @@ def list_field_surveys(project_id: Optional[str] = None, user: User = Depends(ge
                 "latitude": s.latitude,
                 "longitude": s.longitude,
                 "gps_accuracy_m": s.gps_accuracy_m,
+                "measured_area_sqm": s.measured_area_sqm,
+                "remarks": s.remarks,
                 "possession_observed": s.possession_observed,
                 "sync_status": s.sync_status,
                 "conflict_reason": s.conflict_reason,

@@ -1,6 +1,6 @@
 # SRS v2.0 - Production Backend, Compliance & Multi-Sector Architecture (PS 26016)
 
-**Status:** Implemented, updated in v0.36.0
+**Status:** Implemented, updated in v0.37.0
 **Owner Department:** Department of Land Resources (DoLR), Ministry of Rural Development
 
 ## 1. Functional Requirements (PS 26016 Alignment)
@@ -18,6 +18,9 @@
 - **FR-ALERT-01 (Automated Alerts & Queue):** Deduplicated alert scanner for deadline breaches, upcoming deadlines, unpaid awards, court stays, SIA gaps, and survey conflicts, plus retryable `notification_queue` (`IN_APP`, `EMAIL`, `SMS_DLT`).
 - **FR-ALERT-02 (Automatic Scan):** The server scans every `ALERT_SCAN_MINUTES`. Alerts close when the cause is gone and reopen if it returns. Critical alerts are emailed to the district officers without personal details.
 - **FR-CASE-UI-01 (Case Record Window):** Signed-in officers import records, record each statutory step, see what blocks the next stage, and open the live project on the dashboard.
+- **FR-GRV-01 (Grievances):** Anyone can file a grievance on a project and track it with its reference and phone number. District officers reply; one with no reply after 15 days raises an alert.
+- **FR-FIELD-02 (Survey Conflicts):** A survey taken before the parcel changed on the server is kept as a conflict until a CALA or District Collector accepts or rejects it.
+- **NFR-LOAD-01 (Simultaneous Requests):** Requests beyond the database connection limit wait up to 20 seconds, then get HTTP 503. They never block the others.
 - **FR-FIELD-01 (Offline Field Sync):** IndexedDB mobile queue with GPS capture, `client_uuid` idempotency keys, and server-side conflict detection.
 - **FR-AUDIT-01 (Append-Only Hash Chain):** Persistent DB `audit_log` chained with RFC 6234 SHA-256 digests and tamper verification endpoint (`/api/audit/verify`) for auditors, the ministry and administrators. A locked `audit_head` row orders simultaneous writers and exposes deleted entries; PostgreSQL triggers block changes.
 

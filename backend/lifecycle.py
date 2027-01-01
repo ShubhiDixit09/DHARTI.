@@ -13,8 +13,9 @@ from __future__ import annotations
 import calendar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Dict, List, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from backend.db.models import (
@@ -171,6 +172,19 @@ def _codes(parcels: List[Parcel]) -> str:
     return names + (f" and {len(parcels) - 5} more" if len(parcels) > 5 else "")
 
 
+def _awards_and_payments(db: Session, project_id: str) -> Tuple[Dict[int, float], Dict[int, float]]:
+    """Award total and settled total for each parcel, read once for the whole project."""
+    awards = db.query(Award.parcel_id, Award.total_award_inr).filter(
+        Award.project_id == project_id, Award.status == "DECLARED"
+    )
+    paid = (
+        db.query(Payment.parcel_id, func.sum(Payment.disbursed_amount_inr))
+        .filter(Payment.project_id == project_id, Payment.status == "SETTLED")
+        .group_by(Payment.parcel_id)
+    )
+    return {k: v for k, v in awards}, {k: v for k, v in paid}
+
+
 def is_paid(db: Session, parcel: Parcel) -> bool:
     award = active_award(db, parcel.id)
     if not award:
@@ -245,11 +259,13 @@ def stage_blockers(db: Session, proposal: Proposal, stage: "StageSpec", next_sta
         if not latest_notification(db, pid, "DECLARATION"):
             blockers.append(f"Record the published {stage.statutory_ref} declaration first.")
     elif stage.kind == "AWARD":
-        missing = [p for p in unstayed if not active_award(db, p.id)]
+        awards, _ = _awards_and_payments(db, pid)
+        missing = [p for p in unstayed if p.id not in awards]
         if missing or not parcels:
             blockers.append(f"No award is recorded for {_codes(missing) or 'any parcel'}.")
     elif stage.kind == "PAYMENT":
-        unpaid = [p for p in unstayed if not is_paid(db, p)]
+        awards, paid = _awards_and_payments(db, pid)
+        unpaid = [p for p in unstayed if p.id not in awards or paid.get(p.id, 0) + MONEY_TOLERANCE < awards[p.id]]
         if unpaid or not parcels:
             blockers.append(f"Statutory deposit embargo: compensation is not fully paid for {_codes(unpaid) or 'any parcel'}.")
     elif stage.kind == "POSSESSION":

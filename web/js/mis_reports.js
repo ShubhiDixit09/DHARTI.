@@ -4,6 +4,36 @@
  */
 
 class MISReports {
+  /** Report on a real project, from the figures the server computed. */
+  static async renderLive(container, projectId) {
+    const url = `${(window.DHARTI_API_URL || "").replace(/\/$/, "")}/api/reports/mis?project_id=${encodeURIComponent(projectId)}`;
+    container.innerHTML = `<p role="status">Loading the report...</p>`;
+    let report;
+    try {
+      const res = await fetch(url, { credentials: "include" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      report = await res.json();
+    } catch (e) {
+      container.innerHTML = `<p role="alert">The report could not be loaded. Check the connection and open this tab again.</p>`;
+      return;
+    }
+    const row = report.projects[0];
+    const crore = v => `₹${(v / 1e7).toFixed(2)} Cr`;
+    const figures = [
+      ["Parcels", row.parcels_count], ["Parcels in possession", row.ready_parcels], ["Parcels under a court stay", row.court_stay_parcels],
+      ["Area notified", `${row.notified_area_ha} ha`], ["Area acquired", `${row.acquired_area_ha} ha`],
+      ["Compensation sanctioned", crore(row.sanctioned_inr)], ["Compensation paid", crore(row.disbursed_inr)],
+      ["Affected families", row.affected_households], ["Displaced families", row.displaced_households], ["R&R entitlements paid", row.rnr_disbursed_count]
+    ];
+    container.innerHTML = `
+      <div class="mis-report-container" id="mis-printable-sheet">
+        <h3>${escapeHtml(row.project_name)}</h3>
+        <p class="report-meta">${escapeHtml(row.project_id)} | ${escapeHtml(row.district)}, ${escapeHtml(row.state)} | Database records as of ${escapeHtml(new Date(report.generated_at_utc).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }))} IST</p>
+        <table class="mis-data-table"><tbody>${figures.map(([k, v]) => `<tr><th scope="row">${escapeHtml(k)}</th><td>${escapeHtml(v)}</td></tr>`).join("")}</tbody></table>
+        <p class="mis-downloads"><a class="btn-action btn-secondary" href="${escapeHtml(url)}&format=pdf">Download PDF</a> <a class="btn-action btn-secondary" href="${escapeHtml(url)}&format=csv">Download CSV</a></p>
+      </div>`;
+  }
+
   static generateReport(dataStore, pciResult) {
     const p = dataStore.project;
     const parcels = dataStore.parcels;
@@ -20,6 +50,7 @@ class MISReports {
 
     let html = `
       <div class="mis-report-container" id="mis-printable-sheet">
+        <p class="example-data-note">Example data. This is not an official report.</p>
         <div class="mis-report-header">
           <div class="mis-national-emblem">
             <span class="emblem-text">सत्यमेव जयते</span>
@@ -188,7 +219,7 @@ class MISReports {
         </div>
 
         <div class="mis-footer">
-          <p>Certified that the above land acquisition statistics are derived from authoritative state adapters and cryptographically bound to the DHARTI bitemporal ledger.</p>
+          <p>Layout example. The figures above are not from a real acquisition.</p>
           <div class="mis-signatures">
             <div class="sig-block">
               <span class="sig-line"></span>

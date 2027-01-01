@@ -11099,4 +11099,12 @@ body.map-fullscreen-active .panel-card.map-card-expanded-fullscreen {
 .cw-scroll { overflow-x: auto; }
 
 /* Example advisories and stage badges describe the demo corridor, not a live case */
-.live-case .role-advisory-bar, .live-case .step-badge { display: none; }
+.live-case .role-advisory-bar, .live-case .step-badge, .live-case #card-chart-velocity,
+.live-case .chart-card-footer, .live-case #card-chart-national .chart-badge { display: none; }
+
+.example-data-note { margin: 0 0 12px; padding: 6px 10px; border: 1px solid #f59e0b; border-radius: 6px; background: #fffbeb; color: #92400e; font-weight: 600; }
+.kisan-project-pick { display: block; margin-bottom: 8px; font-weight: 600; }
+.kisan-project-pick select { width: 100%; }
+.kisan-track-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; margin-top: 12px; }
+.kisan-track-form label { flex: 1 1 140px; font-size: 0.8rem; }
+.kisan-track-form input { width: 100%; }

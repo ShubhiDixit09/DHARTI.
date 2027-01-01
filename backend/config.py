@@ -24,7 +24,7 @@ def _split_csv(val: str) -> List[str]:
 @dataclass
 class Settings:
     app_name: str = "DHARTI National Land Acquisition & Management Control Plane"
-    app_version: str = "v0.36.0"
+    app_version: str = "v0.37.0"
     env_mode: str = field(default_factory=lambda: os.getenv("ENV_MODE", "development").lower())
     data_residency_region: str = field(default_factory=lambda: os.getenv("DATA_RESIDENCY_REGION", "ap-south-1"))
 

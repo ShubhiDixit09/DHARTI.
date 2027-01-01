@@ -14,12 +14,13 @@ from email.message import EmailMessage
 from typing import Dict, List, Set
 
 import httpx
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from backend.config import settings
 from backend.db.models import (
     Alert,
+    CitizenGrievance,
     FieldSurvey,
     Household,
     NotificationQueue,
@@ -30,7 +31,7 @@ from backend.db.models import (
     User,
 )
 from backend.db.session import SessionLocal, engine
-from backend.lifecycle import refresh_deadline
+from backend.lifecycle import IST, as_utc, refresh_deadline
 
 
 SCAN_LOCK_ID = 26017
@@ -205,7 +206,8 @@ def scan_statutory_alerts(db: Session) -> Dict[str, int]:
                 created += 1
 
     # 3. Court stays & unpaid compensation
-    for parcel in db.query(Parcel).all():
+    unpaid = Parcel.sanctioned_amount_inr > Parcel.disbursed_amount_inr
+    for parcel in db.query(Parcel).filter(or_(Parcel.has_court_stay.is_(True), unpaid)):
         if parcel.has_court_stay:
             where = f" ({parcel.chainage_start_km}-{parcel.chainage_end_km} km)" if parcel.chainage_start_km is not None else ""
             if _ensure_alert(
@@ -282,6 +284,26 @@ def scan_statutory_alerts(db: Session) -> Dict[str, int]:
             entity_id=sv.client_uuid,
             project_id=sv.project_id,
             **places.get(sv.project_id, {}),
+        ):
+            created += 1
+
+    # 6. Landowner grievances without a reply
+    overdue = db.query(CitizenGrievance).filter(
+        CitizenGrievance.status == "OPEN", CitizenGrievance.due_at < now
+    )
+    for g in overdue:
+        if _ensure_alert(
+            db,
+            seen,
+            dedup_key=f"GRIEVANCE:{g.grievance_ref}",
+            alert_type="GRIEVANCE_OVERDUE",
+            severity="CRITICAL",
+            title=f"Grievance without a reply: {g.grievance_ref}",
+            message=f"Filed on {as_utc(g.filed_at).astimezone(IST).date()} about '{g.category}'. No reply yet.",
+            entity_type="GRIEVANCE",
+            entity_id=g.grievance_ref,
+            project_id=g.project_id,
+            **places.get(g.project_id, {}),
         ):
             created += 1
 

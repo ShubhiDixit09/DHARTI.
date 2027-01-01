@@ -7,6 +7,7 @@
  * - Client UUID idempotency keys preventing duplicate records on retry
  * - Conflict surfacing when server parcel data changed after offline capture
  * - Automatic sync when browser connectivity returns
+ * - A survey leaves the phone once the server has stored it. Conflicts are settled by the district office.
  */
 
 (function () {
@@ -111,14 +112,13 @@
 
     async flushQueue(authToken) {
       const items = await this.listPending();
-      const results = { synced: 0, conflicts: 0, failed: 0, items: [] };
+      const results = { synced: 0, conflicts: 0, failed: 0, refused: 0, items: [] };
       const headers = { "Content-Type": "application/json" };
       if (authToken) headers["Authorization"] = "Bearer " + authToken;
 
       for (const item of items) {
-        if (item.sync_state === "CONFLICT") {
-          results.conflicts += 1;
-          results.items.push({ client_uuid: item.client_uuid, status: "CONFLICT" });
+        if (item.sync_state === "REFUSED") {
+          results.refused += 1;
           continue;
         }
         try {
@@ -144,16 +144,22 @@
           if (resp.ok) {
             const data = await resp.json();
             if (data.sync_status === "CONFLICT") {
-              item.sync_state = "CONFLICT";
-              item.last_error = data.conflict_reason || "Server conflict detected.";
-              await this.enqueueSurvey(item);
+              await this.removeItem(item.client_uuid);
               results.conflicts += 1;
-              results.items.push({ client_uuid: item.client_uuid, status: "CONFLICT", reason: item.last_error });
+              results.items.push({ client_uuid: item.client_uuid, status: "CONFLICT", reason: data.conflict_reason });
             } else {
               await this.removeItem(item.client_uuid);
               results.synced += 1;
               results.items.push({ client_uuid: item.client_uuid, status: "SYNCED" });
             }
+          } else if ([400, 403, 404, 409, 422].includes(resp.status)) {
+            // Sending it again cannot succeed. It stays on the phone so that nothing is lost.
+            const body = await resp.json().catch(() => ({}));
+            item.sync_state = "REFUSED";
+            item.last_error = typeof body.detail === "string" ? body.detail : `HTTP ${resp.status}`;
+            await this.enqueueSurvey(item);
+            results.refused += 1;
+            results.items.push({ client_uuid: item.client_uuid, status: "REFUSED", error: item.last_error });
           } else {
             item.last_error = `HTTP ${resp.status}`;
             await this.enqueueSurvey(item);

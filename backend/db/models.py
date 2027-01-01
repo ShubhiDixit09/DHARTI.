@@ -389,6 +389,25 @@ class ObjectionGrievance(Base):
     resolved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class CitizenGrievance(Base):
+    __tablename__ = "citizen_grievances"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    grievance_ref: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.project_id", ondelete="CASCADE"), nullable=False, index=True)
+    parcel_id: Mapped[Optional[int]] = mapped_column(ForeignKey("parcels.id", ondelete="SET NULL"), nullable=True)
+    survey_number: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    applicant_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    phone: Mapped[str] = mapped_column(String(10), nullable=False)
+    category: Mapped[str] = mapped_column(String(128), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="OPEN")  # OPEN, IN_PROGRESS, RESOLVED
+    filed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    reply: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    replied_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 # ---------------------------------------------------------------------------
 # Versioned Document Repository
 # ---------------------------------------------------------------------------
@@ -457,7 +476,7 @@ class FieldSurvey(Base):
     photo_document_id: Mapped[Optional[int]] = mapped_column(ForeignKey("documents.id", ondelete="SET NULL"), nullable=True)
     captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     base_updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    sync_status: Mapped[str] = mapped_column(String(32), nullable=False, default="SYNCED")  # SYNCED, CONFLICT
+    sync_status: Mapped[str] = mapped_column(String(32), nullable=False, default="SYNCED")  # SYNCED, CONFLICT, ACCEPTED, REJECTED
     conflict_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 

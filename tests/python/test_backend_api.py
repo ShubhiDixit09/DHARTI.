@@ -50,6 +50,7 @@ from backend.db.models import AuditLogEntry, Parcel, Payment  # noqa: E402
 from backend.db.seed import seed_database  # noqa: E402
 from backend.db.session import SessionLocal, engine, init_db  # noqa: E402
 from backend.imports import polygon_area_sqm  # noqa: E402
+from backend.lifecycle import IST, add_months  # noqa: E402
 from backend.main import app  # noqa: E402
 
 
@@ -629,6 +630,165 @@ def test_payments_add_up_and_cannot_exceed_the_sanction(client: TestClient):
     assert _import(client, "pfms-csv", header + "P-4,921,1,1,,SETTLED\n")["records_rejected"] == 1
     _import(client, "pfms-csv", header + "P-2,921,3400000,3400000,UTR2,FAILED\n")
     assert _parcel("921").disbursed_amount_inr == 2000000
+
+
+class _Acquisition:
+    """Drives one proposal through the API as an administrator."""
+
+    def __init__(self, client: TestClient, act: str):
+        self.client = client
+        self.auth = _auth_header(_login(client, "admin@dharti.local", "TestAdmin#2026"))
+        self.docket = self.post(
+            "/api/proposals/submit",
+            project_name=f"Lifecycle {act}", sector="HIGHWAY", statutory_act=act, requiring_body="Agency",
+            sponsoring_ministry="Ministry", state="Karnataka", district="Bengaluru Rural",
+            alignment_length_km=2, target_area_ha=1, budget_cr=5,
+        )["docket_id"]
+        self.approve()
+        self.project = self.approve()["proposal"]["project_id"]
+
+    def post(self, path: str, expect: tuple = (200, 201), **body) -> dict:
+        r = self.client.post(path, json=body, headers=self.auth)
+        assert r.status_code in (expect if isinstance(expect, tuple) else (expect,)), r.text
+        return r.json()
+
+    def record(self, what: str, expect: tuple = (200, 201), **body) -> dict:
+        return self.post(f"/api/projects/{self.project}/{what}", expect, **body)
+
+    def approve(self, expect: tuple = (200, 201)) -> dict:
+        return self.post(f"/api/proposals/{self.docket}/transition", expect, action="APPROVE", remarks="Checked")
+
+    def notify(self, kind: str, days: int, expect: tuple = (200, 201), **extra) -> dict:
+        ref = f"{kind}-{uuid.uuid4().hex[:6]}"
+        return self.record(
+            "notifications", expect, kind=kind, notification_ref=ref, title="Gazette", published_on=_days_ago(days), **extra
+        )
+
+    def award(self, code: str, days: int, expect: tuple = (200, 201), **extra) -> dict:
+        body = {"market_rate_sqm": 1000, "multiplication_factor": 1.5, "assets_value_inr": 100000, **extra}
+        return self.record(
+            "awards", expect, parcel_code=code, award_ref=f"AW-{uuid.uuid4().hex[:6]}", award_date=_days_ago(days), **body
+        )
+
+    def lifecycle(self) -> dict:
+        return self.client.get(f"/api/projects/{self.project}/lifecycle", headers=self.auth).json()
+
+
+def _days_ago(days: int) -> str:
+    return str((datetime.now(IST) - timedelta(days=days)).date())
+
+
+def test_highway_acquisition_needs_every_record_from_proposal_to_possession(client: TestClient):
+    case = _Acquisition(client, "NH_ACT_1956")
+    case.approve(409)  # no parcels or notification yet
+    _import(client, "ror-csv", "survey_number,area_sqm,parcel_code\nL1,1000,L1\nL2,1000,L2\nL3,1000,L3\n", case.project)
+    case.notify("PRELIMINARY", 300)
+    case.approve()
+
+    # Objections: only inside 21 days, heard before being decided, and all decided before moving on.
+    late = {"complainant_name": "Asha", "summary": "My house stands here", "parcel_code": "L3"}
+    case.record("objections", 409, filed_on=_days_ago(278), **late)
+    ref = case.record("objections", filed_on=_days_ago(279), **late)["docket_ref"]
+    case.approve(409)
+    decision = {"outcome": "ALLOWED", "order_ref": "ORD-1", "reasons": "Dwelling house, alternative available"}
+    case.post(f"/api/objections/{ref}/decision", 409, **decision)
+    case.post(f"/api/objections/{ref}/hearing", hearing_at=_days_ago(270) + "T10:00:00")
+    case.post(f"/api/objections/{ref}/decision", **decision)
+    case.approve()
+
+    case.notify("DECLARATION", 290, 409)  # inside the objection period
+    case.notify("DECLARATION", 200)
+    case.approve()
+
+    # 1000 sqm x 1000 x 1.5 = 15 lakh land + 1 lakh assets, 100% solatium, 12% a year on land for 200 days
+    award = case.award("L1", 100)
+    assert award["total_award_inr"] == pytest.approx(3_200_000 + 1_500_000 * 0.12 * 200 / 365, abs=0.01)
+    case.award("L1", 100, 409)
+    corrected = case.award("L1", 100, correction_reason="Assets were counted twice", assets_value_inr=0)
+    case.award("L3", 100, 409)  # excluded by the objection order
+    case.approve(409)
+    second = case.award("L2", 100)
+    case.approve()
+
+    pay = "mandate_id,parcel_code,sanctioned_amount_inr,disbursed_amount_inr,utr,status\n"
+    pay += f"LC-1,L1,{corrected['total_award_inr']},{corrected['total_award_inr']},U1,SETTLED\n"
+    _import(client, "pfms-csv", pay, case.project)
+    case.approve(409)
+    handover = {"panchnama_ref": "PAN-1", "handed_over_to": "NHAI", "handed_over_on": _days_ago(1)}
+    case.record("possession", 409, parcel_code="L2", notice_served_on=_days_ago(90), **handover)  # unpaid
+    case.record("possession", 409, parcel_code="L1", notice_served_on=_days_ago(30), **handover)  # short notice
+    case.record("possession", parcel_code="L1", notice_served_on=_days_ago(90), **handover)
+    pay += f"LC-2,L2,{second['total_award_inr']},{second['total_award_inr']},U2,SETTLED\n"
+    _import(client, "pfms-csv", pay, case.project)
+    case.approve()
+    case.approve(409)
+    case.record("possession", parcel_code="L2", notice_served_on=_days_ago(90), **handover)
+    closed = case.approve()["proposal"]
+    assert closed["status"] == "CLOSED"
+    summary = case.lifecycle()
+    assert summary["status"] == "COMPLETED" and len(summary["possession"]) == 2
+    case.record("possession", 409, parcel_code="L2", notice_served_on=_days_ago(90), **handover)
+
+
+def test_legal_time_limits_run_from_publication_and_pause_for_stays(client: TestClient):
+    case = _Acquisition(client, "NH_ACT_1956")
+    _import(client, "ror-csv", "survey_number,area_sqm\nT1,1000\n", case.project)
+    case.notify("PRELIMINARY", 400)
+    case.approve()
+    case.approve()
+    case.notify("DECLARATION", 1, 409)  # more than a year after Section 3A, and the Act allows no extension
+    stay = case.record("court-stays", case_ref="WP 1/2026", court_name="High Court", stayed_from=_days_ago(200))
+    due_while_stayed = case.lifecycle()["case"]["due_on"]
+    assert due_while_stayed > _days_ago(-100)
+    case.post(f"/api/court-stays/{stay['id']}/vacate", vacated_on=_days_ago(150), order_ref="ORD-9")
+    published = datetime.now(IST) - timedelta(days=400)
+    expected = add_months(published, 12).astimezone(IST) + timedelta(days=50)
+    assert case.lifecycle()["case"]["due_on"] == str(expected.date())
+    case.notify("DECLARATION", 1)
+
+
+def test_late_railway_award_pays_for_the_delay_then_lapses(client: TestClient):
+    case = _Acquisition(client, "RAILWAYS_ACT_1989")
+    _import(client, "ror-csv", "survey_number,area_sqm\nR1,1000\n", case.project)
+    case.notify("PRELIMINARY", 800)
+    case.approve()
+    case.approve()
+    case.notify("DECLARATION", 700)
+    case.approve()
+    code = f"{case.project}-SY-R1"
+    case.award(code, 100, 409, extension_order_ref="REASONS-1")  # 600 days: beyond 18 months
+    case.award(code, 290, 409)  # late, no reasons recorded
+    award = case.award(code, 290, extension_order_ref="REASONS-1")  # 410 days: two months begun
+    assert award["delay_compensation_inr"] == pytest.approx(award["total_award_inr"] * 0.10 / 1.10, abs=0.01)
+
+
+def test_lifecycle_records_respect_role_and_district(client: TestClient):
+    case = _Acquisition(client, "NH_ACT_1956")
+    gujarat = _auth_header(_login(client, "cala.bharuch@dharti.local", "TestDemo#2026"))
+    agency = _auth_header(_login(client, "nhai.piu@dharti.local", "TestDemo#2026"))
+    body = {"kind": "PRELIMINARY", "notification_ref": "N-1", "title": "Gazette", "published_on": _days_ago(5)}
+    url = f"/api/projects/{case.project}"
+    for who in (gujarat, agency):
+        assert client.post(f"{url}/notifications", json=body, headers=who).status_code == 403
+    assert client.get(f"{url}/lifecycle", headers=gujarat).status_code == 403
+    client.cookies.clear()
+    assert client.post(f"{url}/notifications", json=body).status_code == 401
+    future = {**body, "published_on": _days_ago(-2)}
+    _import(client, "ror-csv", "survey_number,area_sqm\nF1,1000\n", case.project)
+    assert client.post(f"{url}/notifications", json=future, headers=case.auth).status_code == 422
+
+
+def test_vulnerable_household_blocks_the_award_stage(client: TestClient):
+    case = _Acquisition(client, "NH_ACT_1956")
+    _import(client, "ror-csv", "survey_number,area_sqm\nV1,1000\n", case.project)
+    code = case.record("households", head_name="Sita", category="Artisan", is_vulnerable=True)["household_code"]
+    case.notify("PRELIMINARY", 100)
+    case.approve()
+    case.approve()
+    case.notify("DECLARATION", 50)
+    assert "vulnerable" in case.approve(409)["detail"]
+    case.post(f"/api/households/{code}/entitlements", entitlement_type="HOUSING_UNIT", amount_inr=130000)
+    case.approve()
 
 
 def test_seeded_paid_totals_match_payments(client: TestClient):

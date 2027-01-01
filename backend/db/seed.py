@@ -431,7 +431,7 @@ def seed_database(db: Session) -> None:
         StatutoryNotification(
             project_id="SYN-HWY-KA-001",
             statutory_act="NH_ACT_1956",
-            section_code="SEC_3A",
+            section_code="SEC3A_PRELIM",
             notification_ref="SYN-SO-2026-0001",
             title="Synthetic Sec 3A Preliminary Notice",
             notified_area_ha=14.4,

@@ -22,6 +22,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -174,6 +175,8 @@ class StatutoryNotification(Base):
     notified_area_ha: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     objection_deadline_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Government order that extended the time limit, when this was published after it
+    extension_order_ref: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     document_id: Mapped[Optional[int]] = mapped_column(ForeignKey("documents.id", ondelete="SET NULL"), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="PUBLISHED")
     is_synthetic: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
@@ -213,7 +216,7 @@ class Parcel(Base):
     is_multi_crop_irrigated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     state_status: Mapped[str] = mapped_column(String(64), nullable=False, default="Candidate", index=True)
     # Candidate, Notified, UnderObjection, Declared, Awarded, PaymentPending, InjunctionImposed,
-    # ConstructionReady, PossessionHandedOver, Quarantined
+    # ConstructionReady, PossessionHandedOver, Quarantined, Excluded (objection allowed)
     clearance_status: Mapped[str] = mapped_column(String(64), nullable=False, default="PENDING")
     has_court_stay: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     stay_case_ref: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
@@ -292,6 +295,13 @@ class RnREntitlement(Base):
 
 class Award(Base):
     __tablename__ = "awards"
+    __table_args__ = (
+        # One current award per parcel; corrected ones are kept as SUPERSEDED.
+        Index(
+            "uq_awards_current_per_parcel", "parcel_id", unique=True,
+            sqlite_where=text("status = 'DECLARED'"), postgresql_where=text("status = 'DECLARED'"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     award_ref: Mapped[str] = mapped_column(String(128), unique=True, nullable=False, index=True)
@@ -306,7 +316,10 @@ class Award(Base):
     sec80_delay_interest_inr: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     total_award_inr: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     declared_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
-    status: Mapped[str] = mapped_column(String(32), nullable=False, default="DECLARED")
+    delay_compensation_inr: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    extension_order_ref: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="DECLARED")  # DECLARED, SUPERSEDED
+    correction_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     document_id: Mapped[Optional[int]] = mapped_column(ForeignKey("documents.id", ondelete="SET NULL"), nullable=True)
 
 
@@ -337,8 +350,24 @@ class PossessionRecord(Base):
     panchnama_ref: Mapped[str] = mapped_column(String(128), nullable=False)
     handed_over_to: Mapped[str] = mapped_column(String(255), nullable=False)
     handed_over_by: Mapped[str] = mapped_column(String(255), nullable=False)
+    notice_served_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     handed_over_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     document_id: Mapped[Optional[int]] = mapped_column(ForeignKey("documents.id", ondelete="SET NULL"), nullable=True)
+
+
+class CourtStay(Base):
+    """A stay order. Without a parcel it covers the whole project and pauses its time limits."""
+
+    __tablename__ = "court_stays"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.project_id", ondelete="CASCADE"), nullable=False, index=True)
+    parcel_id: Mapped[Optional[int]] = mapped_column(ForeignKey("parcels.id", ondelete="CASCADE"), nullable=True, index=True)
+    case_ref: Mapped[str] = mapped_column(String(128), nullable=False)
+    court_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    stayed_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    vacated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    vacation_order_ref: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
 
 
 class ObjectionGrievance(Base):
@@ -354,6 +383,8 @@ class ObjectionGrievance(Base):
     filed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     sla_due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="OPEN")  # OPEN, HEARING, RESOLVED, DISMISSED
+    hearing_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    decision_reasons: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     resolution_order_ref: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     resolved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 

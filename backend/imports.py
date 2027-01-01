@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 
 from backend.audit import append_audit_event
 from backend.db.models import IngestionJob, Parcel, ParcelOwner, Payment, Project, User
+from backend.lifecycle import active_award
 from backend.security import mask_identifier
 
 
@@ -271,6 +272,9 @@ class _ParcelWriter:
             self.db.add(parcel)
         elif parcel.id in self.seen:
             raise RowError("This parcel appears twice in the file. Put co-owners in one row, separated by semicolons.")
+
+        if (status or sanctioned is not None) and parcel.id and active_award(self.db, parcel.id):
+            raise RowError("This parcel has an award, so its status and sanctioned amount can't be changed by an import.")
 
         if geom is not None:
             measured = polygon_area_sqm(geom)

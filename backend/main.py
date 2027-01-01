@@ -64,6 +64,7 @@ from backend.db.models import (
 from backend.db.seed import ensure_bootstrap_admin, seed_database
 from backend.db.session import SessionLocal, get_db, init_db
 from backend.imports import import_geojson, import_kml, import_pfms_csv, import_ror_csv
+from backend.lifecycle_api import authorized_project, router as lifecycle_router
 from backend.reports import compute_mis_summary, render_mis_csv, render_mis_pdf
 from backend.security import (
     PERSONAL_DATA_ROLES,
@@ -535,6 +536,9 @@ def register_user(
     return {"id": user.id, "email": user.email, "role": user.role}
 
 
+app.include_router(lifecycle_router)
+
+
 # ---------------------------------------------------------------------------
 # Projects, Parcels, Co-Owners & Households (DB-Backed)
 # ---------------------------------------------------------------------------
@@ -720,7 +724,7 @@ def submit_proposal(
         user, state=payload.state, district=payload.district or payload.districts, project_id=payload.project_id
     )
     if payload.project_id:
-        linked = _get_authorized_project(db, user, payload.project_id)
+        linked = authorized_project(db, user, payload.project_id)
         if linked.state != payload.state.strip():
             raise HTTPException(status_code=422, detail="The proposal and its linked project are in different states.")
     act = normalize_act(payload.statutory_act)
@@ -915,7 +919,7 @@ async def upload_document(
     if existing_doc_uid:
         _get_authorized_document(db, user, existing_doc_uid)
     elif project_id:
-        proj = _get_authorized_project(db, user, project_id)
+        proj = authorized_project(db, user, project_id)
         state, district = proj.state, proj.district
     if parcel_id is not None and not existing_doc_uid:
         _require_parcel_in_project(db, parcel_id, project_id)
@@ -1030,14 +1034,6 @@ def download_document(
 # Bulk Official-Format Importers (RoR CSV, GeoJSON, KML, PFMS CSV)
 # ---------------------------------------------------------------------------
 
-def _get_authorized_project(db: Session, user: User, project_id: str) -> Project:
-    proj = db.query(Project).filter(Project.project_id == project_id).first()
-    if not proj:
-        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
-    enforce_jurisdiction(user, state=proj.state, district=proj.district, project_id=proj.project_id)
-    return proj
-
-
 def _serialize_job(job: IngestionJob) -> Dict[str, Any]:
     return {
         "job_uid": job.job_uid,
@@ -1064,7 +1060,7 @@ async def upload_ror_csv(
     user: User = Depends(require_roles(("STATE_REVENUE", "DISTRICT_COLLECTOR", "CALA", "MINISTRY_DOLR", "ADMIN"))),
     db: Session = Depends(get_db),
 ):
-    proj = _get_authorized_project(db, user, project_id)
+    proj = authorized_project(db, user, project_id)
     job = import_ror_csv(db, project=proj, filename=file.filename or "ror.csv", raw_bytes=await _read_upload(file), actor=user, ip_address=client_ip(request))
     return _serialize_job(job)
 
@@ -1077,7 +1073,7 @@ async def upload_geojson(
     user: User = Depends(require_roles(("STATE_REVENUE", "DISTRICT_COLLECTOR", "CALA", "FIELD_SURVEYOR", "MINISTRY_DOLR", "ADMIN"))),
     db: Session = Depends(get_db),
 ):
-    proj = _get_authorized_project(db, user, project_id)
+    proj = authorized_project(db, user, project_id)
     job = import_geojson(db, project=proj, filename=file.filename or "parcels.geojson", raw_bytes=await _read_upload(file), actor=user, ip_address=client_ip(request))
     return _serialize_job(job)
 
@@ -1090,7 +1086,7 @@ async def upload_kml(
     user: User = Depends(require_roles(("STATE_REVENUE", "DISTRICT_COLLECTOR", "CALA", "FIELD_SURVEYOR", "MINISTRY_DOLR", "ADMIN"))),
     db: Session = Depends(get_db),
 ):
-    proj = _get_authorized_project(db, user, project_id)
+    proj = authorized_project(db, user, project_id)
     job = import_kml(db, project=proj, filename=file.filename or "alignment.kml", raw_bytes=await _read_upload(file), actor=user, ip_address=client_ip(request))
     return _serialize_job(job)
 
@@ -1103,7 +1099,7 @@ async def upload_pfms_csv(
     user: User = Depends(require_roles(("CALA", "DISTRICT_COLLECTOR", "MINISTRY_DOLR", "ADMIN"))),
     db: Session = Depends(get_db),
 ):
-    proj = _get_authorized_project(db, user, project_id)
+    proj = authorized_project(db, user, project_id)
     job = import_pfms_csv(db, project=proj, filename=file.filename or "pfms.csv", raw_bytes=await _read_upload(file), actor=user, ip_address=client_ip(request))
     return _serialize_job(job)
 
@@ -1281,7 +1277,7 @@ def sync_field_survey(
         # Idempotent replay from offline queue
         return {"idempotent_replay": True, "sync_status": existing.sync_status, "id": existing.id, "client_uuid": existing.client_uuid}
 
-    proj = _get_authorized_project(db, user, payload.project_id)
+    proj = authorized_project(db, user, payload.project_id)
     captured = _parse_timestamp(payload.captured_at, "captured_at")
     base_dt = _parse_timestamp(payload.base_updated_at, "base_updated_at") if payload.base_updated_at else None
     parcel = _require_parcel_in_project(db, payload.parcel_id, proj.project_id) if payload.parcel_id is not None else None

@@ -15,6 +15,7 @@ Replaces the legacy Python SimpleHTTPRequestHandler demo server with:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -41,7 +42,12 @@ if str(ROOT_DIR) not in sys.path:
 
 from scripts.cxx_engine import cxx_bridge  # noqa: E402
 
-from backend.alerts import dispatch_pending_notifications, enqueue_notification, scan_statutory_alerts
+from backend.alerts import (
+    dispatch_pending_notifications,
+    enqueue_notification,
+    run_scheduled_alerts,
+    scan_statutory_alerts,
+)
 from backend.audit import append_audit_event, verify_audit_chain
 from backend.config import settings
 from backend.connectors import list_adapters, probe_external_url, test_configured_database
@@ -97,6 +103,15 @@ logging.basicConfig(level=logging.INFO, format="%(message)s")
 audit_logger = logging.getLogger("dharti.http")
 
 
+async def alert_loop(minutes: int) -> None:
+    while True:
+        try:
+            await asyncio.to_thread(run_scheduled_alerts)
+        except Exception as exc:  # one bad round must not stop the next one
+            audit_logger.warning(json.dumps({"event": "ALERT_SCAN_FAILED", "detail": type(exc).__name__}))
+        await asyncio.sleep(minutes * 60)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     settings.validate()
@@ -112,7 +127,10 @@ async def lifespan(_app: FastAPI):
             scan_statutory_alerts(db)
         finally:
             db.close()
+    scanner = asyncio.create_task(alert_loop(settings.alert_scan_minutes)) if settings.alert_scan_minutes > 0 else None
     yield
+    if scanner:
+        scanner.cancel()
 
 
 app = FastAPI(
@@ -586,6 +604,9 @@ def get_project_parcels(
                 "ulpin": pa.ulpin,
                 "survey_number": pa.survey_number,
                 "sub_division": pa.sub_division,
+                "village": pa.village,
+                "taluk": pa.taluk,
+                "district": pa.district,
                 "chainage_start_km": pa.chainage_start_km,
                 "chainage_end_km": pa.chainage_end_km,
                 "carriageway_side": pa.carriageway_side,
@@ -1192,6 +1213,34 @@ def list_alerts(
         ],
         "count": len(items),
     }
+
+
+@app.post("/api/alerts/{alert_id}/acknowledge")
+def acknowledge_alert(
+    alert_id: int,
+    request: Request,
+    user: User = Depends(require_roles(("MINISTRY_DOLR", "STATE_REVENUE", "DISTRICT_COLLECTOR", "CALA", "REHAB_OFFICER"))),
+    db: Session = Depends(get_db),
+):
+    alert = db.get(Alert, alert_id)
+    if not alert:
+        raise HTTPException(status_code=404, detail="Alert not found.")
+    enforce_jurisdiction(user, state=alert.state, district=alert.district, project_id=alert.project_id)
+    if alert.status != "OPEN":
+        raise HTTPException(status_code=409, detail=f"Alert is already {alert.status}.")
+    alert.status = "ACKNOWLEDGED"
+    append_audit_event(
+        db,
+        actor_user_id=user.id,
+        actor_email=user.email,
+        actor_role=user.role,
+        action="ALERT_ACKNOWLEDGED",
+        entity_type="ALERT",
+        entity_id=str(alert.id),
+        ip_address=client_ip(request),
+    )
+    db.commit()
+    return {"id": alert.id, "status": alert.status}
 
 
 @app.post("/api/alerts/scan")

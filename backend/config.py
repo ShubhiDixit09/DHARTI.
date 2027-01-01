@@ -24,7 +24,7 @@ def _split_csv(val: str) -> List[str]:
 @dataclass
 class Settings:
     app_name: str = "DHARTI National Land Acquisition & Management Control Plane"
-    app_version: str = "v0.35.0"
+    app_version: str = "v0.36.0"
     env_mode: str = field(default_factory=lambda: os.getenv("ENV_MODE", "development").lower())
     data_residency_region: str = field(default_factory=lambda: os.getenv("DATA_RESIDENCY_REGION", "ap-south-1"))
 
@@ -83,6 +83,11 @@ class Settings:
     )
 
     # Notifications (optional; dry-run logged in DB queue if unset)
+    # HTTP email API (Resend format). Use this on hosts that block SMTP, such as Render's free plan.
+    email_api_url: str = field(default_factory=lambda: os.getenv("EMAIL_API_URL", "https://api.resend.com/emails"))
+    email_api_key: str = field(default_factory=lambda: os.getenv("EMAIL_API_KEY", ""))
+    # How often the server looks for missed deadlines and sends queued messages. 0 turns it off.
+    alert_scan_minutes: int = field(default_factory=lambda: int(os.getenv("ALERT_SCAN_MINUTES", "15")))
     smtp_host: str = field(default_factory=lambda: os.getenv("SMTP_HOST", ""))
     smtp_port: int = field(default_factory=lambda: int(os.getenv("SMTP_PORT", "587")))
     smtp_user: str = field(default_factory=lambda: os.getenv("SMTP_USER", ""))

@@ -820,6 +820,9 @@ def project_lifecycle(
     return {
         "project_id": project_id,
         "project_name": project.project_name,
+        "state": project.state,
+        "district": project.district,
+        "alignment_length_km": project.alignment_length_km,
         "status": project.status,
         "case": case,
         "notifications": [_notification_json(n) for n in rows(StatutoryNotification, StatutoryNotification.published_at)],

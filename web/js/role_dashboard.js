@@ -734,8 +734,51 @@ class RoleDashboardManager {
     `;
   }
 
+  /** Labels for the KPI cards when app.js has filled them from the server. */
+  applyLiveLabels() {
+    document.body.classList.add("live-case");
+    const labels = {
+      "kpi-corridor-km": ["Corridor Length", "From the approved proposal"],
+      "kpi-pci-val": ["Possession Continuity", "Longest unbroken run ready"],
+      "kpi-area-notified": ["Area Recorded", "Measured from parcels"],
+      "kpi-parcels-ready": ["Parcels in Possession", "Of all parcels"],
+      "kpi-disbursed-inr": ["Compensation Paid", "Settled payments"],
+      "kpi-stays-count": ["Court Stays", "Parcels under a stay"],
+      "kpi-households-count": ["Affected Families", "Recorded"]
+    };
+    Object.entries(labels).forEach(([id, [header, sub]]) => {
+      const el = document.getElementById(id);
+      const card = el ? el.closest(".kpi-card") : null;
+      if (!card) return;
+      const headerEl = card.querySelector(".kpi-header");
+      const subEl = card.querySelector(".kpi-sub");
+      if (headerEl) headerEl.textContent = header;
+      if (subEl) subEl.textContent = sub;
+    });
+    const families = (window.dataStore && window.dataStore.households) || [];
+    const rnrEl = document.getElementById("kpi-rnr-status");
+    if (rnrEl) rnrEl.textContent = `${families.filter(h => h.rnr).length} / ${families.length}`;
+    const rnrCard = rnrEl ? rnrEl.closest(".kpi-card") : null;
+    if (rnrCard && rnrCard.querySelector(".kpi-header")) rnrCard.querySelector(".kpi-header").textContent = "Families with R&R";
+    if (rnrCard && rnrCard.querySelector(".kpi-sub")) rnrCard.querySelector(".kpi-sub").textContent = "Entitlement sanctioned";
+    const thead = document.querySelector("#panel-cockpit .custom-table thead tr");
+    if (thead) {
+      thead.innerHTML = ["Parcel", "ULPIN", "Survey", "Chainage", "Paid", "State", "Court Stay"].map(h => `<th>${h}</th>`).join("");
+    }
+    const dossier = document.getElementById("role-inspector-dossier-container");
+    if (dossier) dossier.innerHTML = "";
+  }
+
   applyRoleToDashboard() {
     const role = this.roleConfig;
+    if (window.dataStore && window.dataStore.isLive) {
+      this.applyLiveLabels();
+      if (window.app && window.app.mapView && typeof window.app.mapView.setRole === "function") {
+        window.app.mapView.setRole(this.currentRole);
+      }
+      return;
+    }
+    if (document.body) document.body.classList.remove("live-case");
 
     // 1. Update 8 KPI Cards
     role.kpis.forEach(kpi => {

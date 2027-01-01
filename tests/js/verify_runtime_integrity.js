@@ -58,6 +58,7 @@ global.WhatsAppKisanBot = class { init() {} };
 global.GisRadarWidget = class { init() {} };
 
 // Load core modules
+require('../../web/js/case_workspace.js');
 require('../../web/js/pci_engine.js');
 require('../../web/js/data_store.js');
 require('../../web/js/project_tracker.js');

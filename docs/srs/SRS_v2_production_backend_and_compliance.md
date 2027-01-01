@@ -1,6 +1,6 @@
 # SRS v2.0 - Production Backend, Compliance & Multi-Sector Architecture (PS 26016)
 
-**Status:** Implemented, updated in v0.35.0
+**Status:** Implemented, updated in v0.36.0
 **Owner Department:** Department of Land Resources (DoLR), Ministry of Rural Development
 
 ## 1. Functional Requirements (PS 26016 Alignment)
@@ -16,6 +16,8 @@
 - **FR-VAULT-01 (Versioned Document Vault):** Content-addressed immutable storage with SHA-256 verification on write and download, extension allowlist with content check, monotonic version history, and full audit trail.
 - **FR-MIS-01 (Server-Generated Reports):** Live database aggregations filtered by state, district, sector, and project exported as JSON, CSV, and valid PDF 1.4.
 - **FR-ALERT-01 (Automated Alerts & Queue):** Deduplicated alert scanner for deadline breaches, upcoming deadlines, unpaid awards, court stays, SIA gaps, and survey conflicts, plus retryable `notification_queue` (`IN_APP`, `EMAIL`, `SMS_DLT`).
+- **FR-ALERT-02 (Automatic Scan):** The server scans every `ALERT_SCAN_MINUTES`. Alerts close when the cause is gone and reopen if it returns. Critical alerts are emailed to the district officers without personal details.
+- **FR-CASE-UI-01 (Case Record Window):** Signed-in officers import records, record each statutory step, see what blocks the next stage, and open the live project on the dashboard.
 - **FR-FIELD-01 (Offline Field Sync):** IndexedDB mobile queue with GPS capture, `client_uuid` idempotency keys, and server-side conflict detection.
 - **FR-AUDIT-01 (Append-Only Hash Chain):** Persistent DB `audit_log` chained with RFC 6234 SHA-256 digests and tamper verification endpoint (`/api/audit/verify`) for auditors, the ministry and administrators. A locked `audit_head` row orders simultaneous writers and exposes deleted entries; PostgreSQL triggers block changes.
 

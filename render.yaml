@@ -39,6 +39,10 @@ services:
         sync: false
       - key: S3_SECRET_ACCESS_KEY
         sync: false
+      - key: EMAIL_API_KEY
+        sync: false
+      - key: SMTP_FROM
+        sync: false
       - key: GDRIVE_WEBHOOK_URL
         sync: false
       - key: DHARTI_VAULT_SECRET

@@ -73,9 +73,9 @@ class ProposalGatewayManager {
       bar.innerHTML = `
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
           <div>
-            <strong style="color:#002147;">Signed in:</strong> ${this.currentUser.full_name}
+            <strong style="color:#002147;">Signed in:</strong> ${escapeHtml(this.currentUser.full_name)}
             <span style="background:#dbeafe; color:#1e40af; padding:2px 6px; border-radius:3px; font-weight:700; margin-left:6px;">${this.currentUser.role}</span>
-            <span style="color:#475569; margin-left:6px;">Jurisdiction: ${jur}</span>
+            <span style="color:#475569; margin-left:6px;">Jurisdiction: ${escapeHtml(jur)}</span>
           </div>
           <button type="button" onclick="window.proposalGateway.logout()" style="padding:4px 10px; font-size:0.74rem; border:1px solid #94a3b8; background:#fff; color:#0f172a; border-radius:4px; cursor:pointer;">Sign Out</button>
         </div>`;
@@ -354,18 +354,21 @@ class ProposalGatewayManager {
       const actionBtnHtml = closedOrRejected
         ? `<span style="font-size: 0.78rem; font-weight: 800; color: ${prop.status === "CLOSED" ? "#166534" : "#991b1b"}; padding: 5px 12px; border-radius: 4px;">${prop.status}</span>`
         : `<button type="button" class="btn-action btn-primary" onclick="window.proposalGateway.advanceGate('${prop.docket_id}', ${curG}, 'APPROVE')" style="padding: 6px 14px; font-size: 0.78rem; font-weight: 700;">Advance Stage (Gate ${curG})</button>`;
+      const caseBtnHtml = prop.project_id && this.currentUser
+        ? `<button type="button" class="btn-action btn-secondary" data-project-id="${escapeHtml(prop.project_id)}" onclick="window.caseWorkspace.open(this.dataset.projectId)" style="padding: 6px 14px; font-size: 0.78rem; font-weight: 700; margin-right: 8px;">Open case record</button>`
+        : "";
 
       return `
         <div class="gov-card" style="margin-bottom: 14px; background: #ffffff; border: 1.5px solid #cbd5e1; border-top: 3.5px solid #002147; border-radius: 6px; padding: 16px;">
           <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 10px; flex-wrap: wrap; gap: 8px;">
             <div>
               <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-                <span class="proof-badge-official" style="font-size: 0.72rem; background: #002147; color: #ffffff; padding: 2px 8px; border-radius: 3px; font-weight: 700;">${prop.docket_id}</span>
+                <span class="proof-badge-official" style="font-size: 0.72rem; background: #002147; color: #ffffff; padding: 2px 8px; border-radius: 3px; font-weight: 700;">${escapeHtml(prop.docket_id)}</span>
                 ${synTag}
-                <span style="font-size: 0.72rem; color: #334155; font-weight: 600;">${prop.statutory_act || "RFCTLARR_2013"} | Stage: ${prop.current_stage || "PROPOSAL_SUBMITTED"}</span>
+                <span style="font-size: 0.72rem; color: #334155; font-weight: 600;">${escapeHtml(prop.statutory_act || "RFCTLARR_2013")} | Stage: ${escapeHtml(prop.current_stage || "PROPOSAL_SUBMITTED")}</span>
               </div>
-              <h4 style="margin: 4px 0 2px 0; color: #002147; font-size: 1.02rem; font-weight: 700;">${prop.project_name}</h4>
-              <span style="font-size: 0.78rem; color: #475569;">${prop.requiring_body} | ${prop.district || prop.districts || ""}, ${prop.state || ""}</span>
+              <h4 style="margin: 4px 0 2px 0; color: #002147; font-size: 1.02rem; font-weight: 700;">${escapeHtml(prop.project_name)}</h4>
+              <span style="font-size: 0.78rem; color: #475569;">${escapeHtml(prop.requiring_body)} | ${escapeHtml(prop.district || prop.districts || "")}, ${escapeHtml(prop.state || "")}</span>
             </div>
             <div style="text-align: right;">
               <span style="font-size: 0.74rem; color: #64748b;">Target Area / Budget</span>
@@ -377,7 +380,7 @@ class ProposalGatewayManager {
           </div>
           <div style="display: flex; justify-content: space-between; align-items: center; border-top: 1px solid #e2e8f0; padding-top: 10px; margin-top: 10px; flex-wrap: wrap; gap: 8px;">
             <span style="font-family: var(--font-mono); font-size: 0.70rem; color: #64748b;">SHA-256: ${prop.sha256 ? prop.sha256.slice(0, 24) : "N/A"}...</span>
-            <div>${actionBtnHtml}</div>
+            <div>${caseBtnHtml}${actionBtnHtml}</div>
           </div>
         </div>`;
     }).join("");

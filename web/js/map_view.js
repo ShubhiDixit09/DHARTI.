@@ -726,16 +726,16 @@ class MapView {
     return `
       <div class="map-popup-card">
         <div class="popup-header">
-          <span class="popup-title">Parcel P-${p.parcel_id} (Sy ${p.survey_number})</span>
+          <span class="popup-title">Parcel P-${p.parcel_id} (Sy ${escapeHtml(p.survey_number)})</span>
           <span class="popup-badge badge-${p.state}">${p.state}</span>
         </div>
         <div class="popup-body">
-          <p><b>ULPIN:</b> <code>${p.ulpin}</code></p>
-          <p><b>Owner:</b> ${p.owner_name || "Not provided"}</p>
+          <p><b>ULPIN:</b> <code>${escapeHtml(p.ulpin)}</code></p>
+          <p><b>Owner:</b> ${escapeHtml(p.owner_name || "Not provided")}</p>
           <p><b>Chainage:</b> KM ${p.chainage_start_km} &rarr; KM ${p.chainage_end_km}</p>
           <p><b>Disbursement:</b> ₹${(p.disbursed_amount_inr / 1e7).toFixed(2)} Cr / ₹${(p.sanctioned_amount_inr / 1e7).toFixed(2)} Cr</p>
           ${roleBody}
-          ${p.court_stay ? `<div class="popup-alert-danger"><b>High Court Stay Active:</b> ${p.stay_details}</div>` : ""}
+          ${p.court_stay ? `<div class="popup-alert-danger"><b>High Court Stay Active:</b> ${escapeHtml(p.stay_details)}</div>` : ""}
         </div>
         <button class="popup-action-btn" onclick="window.app.selectParcel(${p.parcel_id})">Inspect in Sandbox</button>
       </div>
@@ -776,7 +776,7 @@ class MapView {
             <div class="gis-parcel-callout-pill" onclick="if(window.openParcelPopup){ window.openParcelPopup(${p.parcel_id}, event); }">
               <div class="callout-pill-row">
                 <span class="callout-pulse-dot"></span>
-                <span>Parcel P-${p.parcel_id} (Sy ${p.survey_number}/${p.sub_division})</span>
+                <span>Parcel P-${p.parcel_id} (Sy ${escapeHtml(p.survey_number)}/${escapeHtml(p.sub_division)})</span>
                 <span class="callout-stay-badge">Stay Active</span>
               </div>
               <div class="callout-click-prompt">
@@ -795,7 +795,7 @@ class MapView {
           const calloutHtml = `
             <div class="gis-parcel-callout-pill regular-parcel-pill" onclick="if(window.openParcelPopup){ window.openParcelPopup(${p.parcel_id}, event); }">
               <div class="callout-pill-row">
-                <span>Parcel ${p.parcel_id} (Sy ${p.survey_number})</span>
+                <span>Parcel ${p.parcel_id} (Sy ${escapeHtml(p.survey_number)})</span>
                 <span class="callout-state-badge">${p.state}</span>
               </div>
               <div class="callout-click-prompt">
@@ -865,7 +865,8 @@ class MapView {
   }
 
   fitCorridorBounds(fly = true) {
-    if (!this.map) return;
+    // While its tab is hidden the map has no size. Switching to the tab fits it again.
+    if (!this.map || (this.map.getSize && !this.map.getSize().x)) return;
     const parcels = window.dataStore && window.dataStore.parcels ? window.dataStore.parcels : [];
     const bounds = L.latLngBounds([]);
     parcels.forEach(p => {

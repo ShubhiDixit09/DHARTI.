@@ -10,6 +10,7 @@ persistent SHA-256 audit chain integrity & tamper detection, and honest probes.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import os
 import subprocess
@@ -20,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from shapely.geometry import Polygon
@@ -37,6 +39,7 @@ os.environ["ENV_MODE"] = "development"
 os.environ["ALLOW_DEV_SEED"] = "true"
 os.environ["DHARTI_BOOTSTRAP_ADMIN_PASSWORD"] = "TestAdmin#2026"
 os.environ["DHARTI_DEMO_PASSWORD"] = "TestDemo#2026"
+os.environ["ALERT_SCAN_MINUTES"] = "0"  # tests run the scan themselves
 os.environ["RATE_LIMIT_RPM"] = "10000"
 os.environ["AUTH_RATE_LIMIT_RPM"] = "10000"
 
@@ -44,9 +47,11 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from backend import alerts  # noqa: E402
+from backend.alerts import scan_statutory_alerts  # noqa: E402
 from backend.audit import verify_audit_chain  # noqa: E402
 from backend.config import settings  # noqa: E402
-from backend.db.models import AuditLogEntry, Parcel, Payment  # noqa: E402
+from backend.db.models import Alert, AuditLogEntry, NotificationQueue, Parcel, Payment  # noqa: E402
 from backend.db.seed import seed_database  # noqa: E402
 from backend.db.session import SessionLocal, engine, init_db  # noqa: E402
 from backend.imports import polygon_area_sqm  # noqa: E402
@@ -789,6 +794,60 @@ def test_vulnerable_household_blocks_the_award_stage(client: TestClient):
     assert "vulnerable" in case.approve(409)["detail"]
     case.post(f"/api/households/{code}/entitlements", entitlement_type="HOUSING_UNIT", amount_inr=130000)
     case.approve()
+
+
+def test_alerts_close_reopen_and_reach_the_district_officer(client: TestClient, monkeypatch):
+    admin = _auth_header(_login(client, "admin@dharti.local", "TestAdmin#2026"))
+    client.cookies.clear()
+
+    def scan(has_stay=None):
+        with SessionLocal() as db:
+            parcel = db.query(Parcel).filter(Parcel.district == "Bengaluru Rural").order_by(Parcel.id).first()
+            if has_stay is not None:
+                parcel.has_court_stay = has_stay
+                db.commit()
+            scan_statutory_alerts(db)
+            alert = db.query(Alert).filter(Alert.dedup_key == f"COURT_STAY:{parcel.parcel_code}").first()
+            emails = [] if not alert else db.query(NotificationQueue).filter_by(alert_id=alert.id, channel="EMAIL").all()
+            return alert and (alert.id, alert.status), [(m.recipient, m.status) for m in emails]
+
+    scan(False)
+    (alert_id, status), emails = scan(True)
+    assert status == "OPEN"
+    assert emails and {r for r, _ in emails} == {"collector.blr-rural@dharti.local"}
+    assert client.post(f"/api/alerts/{alert_id}/acknowledge", headers=admin).status_code == 200
+    assert client.post(f"/api/alerts/{alert_id}/acknowledge", headers=admin).status_code == 409
+    assert scan() == ((alert_id, "ACKNOWLEDGED"), emails)  # still there: no second email
+    assert scan(False)[0] == (alert_id, "RESOLVED")
+    assert scan(True)[0] == (alert_id, "OPEN")
+    outsider = _auth_header(_login(client, "cala.bharuch@dharti.local", "TestDemo#2026"))
+    client.cookies.clear()
+    assert client.post(f"/api/alerts/{alert_id}/acknowledge", headers=outsider).status_code == 403
+    scan(False)
+
+
+def test_email_api_sends_once_and_retries_after_a_wait(client: TestClient, monkeypatch):
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append(kwargs["json"]["to"][0])
+        return httpx.Response(500 if len(calls) == 1 else 200, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(alerts.httpx, "post", fake_post)
+    monkeypatch.setattr(alerts, "settings", dataclasses.replace(alerts.settings, email_api_key="test-key"))
+    with SessionLocal() as db:
+        db.query(NotificationQueue).filter_by(status="QUEUED").update({"status": "DRY_RUN"})
+        db.commit()
+        item = alerts.enqueue_notification(db, channel="EMAIL", recipient="a@example.org", subject="S", body="B")
+        assert alerts.dispatch_pending_notifications(db)["failed"] == 1
+        assert alerts.dispatch_pending_notifications(db)["processed"] == 0  # waits before trying again
+        item.next_retry_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        db.commit()
+        assert alerts.dispatch_pending_notifications(db)["sent"] == 1
+        assert alerts.dispatch_pending_notifications(db)["processed"] == 0
+        db.refresh(item)
+        assert item.status == "SENT" and item.attempts == 2 and item.last_error is None
+    assert calls == ["a@example.org"] * 2
 
 
 def test_seeded_paid_totals_match_payments(client: TestClient):

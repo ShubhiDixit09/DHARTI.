@@ -2,7 +2,7 @@
 
 Generates deduplicated alerts for overdue/upcoming proposal deadlines, unpaid
 sanctioned awards, active court stays, SIA unmapped vulnerable families, and
-offline field survey conflicts. Supports IN_APP (live), EMAIL (SMTP), and
+offline field survey conflicts. Supports IN_APP (live), EMAIL (HTTP API or SMTP), and
 DLT-compliant SMS webhook delivery with honest DRY_RUN status when unconfigured.
 """
 
@@ -11,9 +11,10 @@ from __future__ import annotations
 import smtplib
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
-from typing import Dict, List
+from typing import Dict, List, Set
 
 import httpx
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend.config import settings
@@ -26,11 +27,62 @@ from backend.db.models import (
     Parcel,
     Project,
     Proposal,
+    User,
 )
+from backend.db.session import SessionLocal, engine
+from backend.lifecycle import refresh_deadline
+
+
+SCAN_LOCK_ID = 26017
+
+# Who acts on each kind of alert. Critical ones are also emailed to these officers.
+ALERT_OFFICERS = {
+    "SIA_GAP": ("REHAB_OFFICER", "DISTRICT_COLLECTOR"),
+}
+DEFAULT_ALERT_OFFICERS = ("CALA", "DISTRICT_COLLECTOR")
+
+
+def _notify(db: Session, alert: Alert) -> None:
+    now = datetime.now(timezone.utc)
+    db.add(
+        NotificationQueue(
+            alert_id=alert.id,
+            channel="IN_APP",
+            recipient=f"{alert.district or alert.state or 'NATIONAL'}_OPS",
+            subject=alert.title,
+            body=alert.message,
+            status="SENT",
+            attempts=1,
+            sent_at=now,
+        )
+    )
+    if alert.severity != "CRITICAL" or not alert.district:
+        return
+    officers = db.query(User).filter(
+        User.is_active.is_(True),
+        User.role.in_(ALERT_OFFICERS.get(alert.alert_type, DEFAULT_ALERT_OFFICERS)),
+        User.jurisdiction_level == "DISTRICT",
+        User.jurisdiction_state == alert.state,
+        User.jurisdiction_district == alert.district,
+    )
+    for officer in officers:
+        db.add(
+            NotificationQueue(
+                alert_id=alert.id,
+                channel="EMAIL",
+                recipient=officer.email,
+                subject=alert.title,
+                # Names and case details stay inside the system.
+                body=f"{alert.title}\n\nSign in to DHARTI to see the details and act on it.",
+                status="QUEUED",
+                next_retry_at=now,
+            )
+        )
 
 
 def _ensure_alert(
     db: Session,
+    seen: Set[str],
     *,
     dedup_key: str,
     alert_type: str,
@@ -43,9 +95,16 @@ def _ensure_alert(
     state: str | None = None,
     district: str | None = None,
 ) -> bool:
+    seen.add(dedup_key)
     existing = db.query(Alert).filter(Alert.dedup_key == dedup_key).first()
-    if existing:
+    if existing and existing.status != "RESOLVED":
         return False
+    if existing:  # the problem came back
+        existing.status = "OPEN"
+        existing.message = message
+        existing.created_at = datetime.now(timezone.utc)
+        _notify(db, existing)
+        return True
     alert = Alert(
         dedup_key=dedup_key,
         alert_type=alert_type,
@@ -62,26 +121,18 @@ def _ensure_alert(
     db.add(alert)
     db.flush()
 
-    # Queue in-app notification immediately
-    db.add(
-        NotificationQueue(
-            alert_id=alert.id,
-            channel="IN_APP",
-            recipient=f"{district or state or 'NATIONAL'}_OPS",
-            subject=alert.title,
-            body=alert.message,
-            status="SENT",
-            attempts=1,
-            sent_at=datetime.now(timezone.utc),
-        )
-    )
+    _notify(db, alert)
     return True
 
 
 def scan_statutory_alerts(db: Session) -> Dict[str, int]:
     """Scans live DB tables for statutory deadlines, holds, and safeguard gaps."""
+    if db.get_bind().dialect.name == "postgresql":
+        # One scan at a time, released on commit. Two together would insert the same alert twice.
+        db.execute(select(func.pg_advisory_xact_lock(SCAN_LOCK_ID)))
     now = datetime.now(timezone.utc)
     created = 0
+    seen: Set[str] = set()
     # Alerts are filtered by district, so each one needs its project's location.
     places = {
         pid: {"state": st, "district": dist}
@@ -91,6 +142,8 @@ def scan_statutory_alerts(db: Session) -> Dict[str, int]:
     # 1. Proposal statutory deadlines
     proposals: List[Proposal] = db.query(Proposal).filter(Proposal.status.in_(["IN_PROGRESS", "SENT_BACK"])).all()
     for p in proposals:
+        if p.project_id:
+            refresh_deadline(db, p)  # an open court stay moves the legal date every day
         if not p.stage_deadline_at:
             continue
         dl = p.stage_deadline_at
@@ -100,6 +153,7 @@ def scan_statutory_alerts(db: Session) -> Dict[str, int]:
         if days_left < 0:
             if _ensure_alert(
                 db,
+                seen,
                 dedup_key=f"PROP_BREACH:{p.docket_id}:{p.current_stage}",
                 alert_type="DEADLINE_BREACH",
                 severity="CRITICAL",
@@ -115,6 +169,7 @@ def scan_statutory_alerts(db: Session) -> Dict[str, int]:
         elif days_left <= 7:
             if _ensure_alert(
                 db,
+                seen,
                 dedup_key=f"PROP_SOON:{p.docket_id}:{p.current_stage}",
                 alert_type="DEADLINE_UPCOMING",
                 severity="WARNING",
@@ -136,6 +191,7 @@ def scan_statutory_alerts(db: Session) -> Dict[str, int]:
         if dl < now:
             if _ensure_alert(
                 db,
+                seen,
                 dedup_key=f"OBJ_BREACH:{ob.docket_ref}",
                 alert_type="DEADLINE_BREACH",
                 severity="CRITICAL",
@@ -154,6 +210,7 @@ def scan_statutory_alerts(db: Session) -> Dict[str, int]:
             where = f" ({parcel.chainage_start_km}-{parcel.chainage_end_km} km)" if parcel.chainage_start_km is not None else ""
             if _ensure_alert(
                 db,
+                seen,
                 dedup_key=f"COURT_STAY:{parcel.parcel_code}",
                 alert_type="COURT_STAY",
                 severity="CRITICAL",
@@ -170,6 +227,7 @@ def scan_statutory_alerts(db: Session) -> Dict[str, int]:
             due = parcel.sanctioned_amount_inr - parcel.disbursed_amount_inr
             if _ensure_alert(
                 db,
+                seen,
                 dedup_key=f"UNPAID:{parcel.parcel_code}",
                 alert_type="UNPAID_AWARD",
                 severity="WARNING",
@@ -197,6 +255,7 @@ def scan_statutory_alerts(db: Session) -> Dict[str, int]:
     for hh in unmapped:
         if _ensure_alert(
             db,
+            seen,
             dedup_key=f"SIA_GAP:{hh.household_code}",
             alert_type="SIA_GAP",
             severity="CRITICAL",
@@ -213,6 +272,7 @@ def scan_statutory_alerts(db: Session) -> Dict[str, int]:
     for sv in db.query(FieldSurvey).filter(FieldSurvey.sync_status == "CONFLICT").all():
         if _ensure_alert(
             db,
+            seen,
             dedup_key=f"SURVEY_CONFLICT:{sv.client_uuid}",
             alert_type="SURVEY_CONFLICT",
             severity="WARNING",
@@ -225,9 +285,15 @@ def scan_statutory_alerts(db: Session) -> Dict[str, int]:
         ):
             created += 1
 
+    resolved = 0
+    for alert in db.query(Alert).filter(Alert.status != "RESOLVED"):
+        if alert.dedup_key not in seen:
+            alert.status = "RESOLVED"
+            resolved += 1
+
     db.commit()
     total_open = db.query(Alert).filter(Alert.status == "OPEN").count()
-    return {"alerts_created": created, "total_open_alerts": total_open}
+    return {"alerts_created": created, "alerts_resolved": resolved, "total_open_alerts": total_open}
 
 
 def enqueue_notification(db: Session, *, channel: str, recipient: str, subject: str, body: str) -> NotificationQueue:
@@ -249,73 +315,91 @@ def enqueue_notification(db: Session, *, channel: str, recipient: str, subject: 
     return item
 
 
-def dispatch_pending_notifications(db: Session, limit: int = 50) -> Dict[str, int]:
-    """Processes queued notifications with honest provider status and retry backoff."""
-    now = datetime.now(timezone.utc)
-    queued = (
-        db.query(NotificationQueue)
-        .filter(NotificationQueue.status == "QUEUED")
-        .order_by(NotificationQueue.id.asc())
-        .limit(limit)
-        .all()
-    )
-    sent = dry_run = failed = 0
-    for item in queued:
-        item.attempts += 1
-        try:
-            if item.channel == "IN_APP":
-                item.status = "SENT"
-                item.sent_at = now
-                sent += 1
-            elif item.channel == "EMAIL":
-                if not settings.smtp_host:
-                    item.status = "DRY_RUN"
-                    item.last_error = "SMTP_HOST not configured; recorded safely in DB queue."
-                    dry_run += 1
-                else:
-                    msg = EmailMessage()
-                    msg["From"] = settings.smtp_from
-                    msg["To"] = item.recipient
-                    msg["Subject"] = item.subject
-                    msg.set_content(item.body)
-                    with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10) as smtp:
-                        smtp.starttls()
-                        if settings.smtp_user:
-                            smtp.login(settings.smtp_user, settings.smtp_password)
-                        smtp.send_message(msg)
-                    item.status = "SENT"
-                    item.sent_at = now
-                    sent += 1
-            elif item.channel == "SMS_DLT":
-                if not (settings.sms_provider_url and settings.sms_dlt_entity_id and settings.sms_api_key):
-                    item.status = "DRY_RUN"
-                    item.last_error = "DLT SMS provider credentials not configured; recorded safely in DB queue."
-                    dry_run += 1
-                else:
-                    resp = httpx.post(
-                        settings.sms_provider_url,
-                        json={
-                            "entity_id": settings.sms_dlt_entity_id,
-                            "to": item.recipient,
-                            "message": item.body[:160],
-                        },
-                        headers={"Authorization": f"Bearer {settings.sms_api_key}"},
-                        timeout=10.0,
-                    )
-                    if 200 <= resp.status_code < 300:
-                        item.status = "SENT"
-                        item.sent_at = now
-                        sent += 1
-                    else:
-                        item.status = "FAILED" if item.attempts >= 3 else "QUEUED"
-                        item.last_error = f"SMS gateway HTTP {resp.status_code}"
-                        item.next_retry_at = now + timedelta(minutes=5 * item.attempts)
-                        failed += 1
-        except Exception as exc:
-            item.status = "FAILED" if item.attempts >= 3 else "QUEUED"
-            item.last_error = str(exc)[:500]
-            item.next_retry_at = now + timedelta(minutes=5 * item.attempts)
-            failed += 1
+class _NotConfigured(Exception):
+    """The channel has no provider, so the message stays recorded but is not sent."""
 
-    db.commit()
-    return {"processed": len(queued), "sent": sent, "dry_run": dry_run, "failed": failed}
+
+def _send_email(item: NotificationQueue) -> None:
+    if settings.email_api_key:
+        httpx.post(
+            settings.email_api_url,
+            json={"from": settings.smtp_from, "to": [item.recipient], "subject": item.subject, "text": item.body},
+            headers={"Authorization": f"Bearer {settings.email_api_key}"},
+            timeout=10.0,
+        ).raise_for_status()
+        return
+    if not settings.smtp_host:
+        raise _NotConfigured("Neither EMAIL_API_KEY nor SMTP_HOST is configured.")
+    msg = EmailMessage()
+    msg["From"] = settings.smtp_from
+    msg["To"] = item.recipient
+    msg["Subject"] = item.subject
+    msg.set_content(item.body)
+    with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10) as smtp:
+        smtp.starttls()
+        if settings.smtp_user:
+            smtp.login(settings.smtp_user, settings.smtp_password)
+        smtp.send_message(msg)
+
+
+def _send_sms(item: NotificationQueue) -> None:
+    if not (settings.sms_provider_url and settings.sms_dlt_entity_id and settings.sms_api_key):
+        raise _NotConfigured("DLT SMS provider credentials are not configured.")
+    httpx.post(
+        settings.sms_provider_url,
+        json={"entity_id": settings.sms_dlt_entity_id, "to": item.recipient, "message": item.body[:160]},
+        headers={"Authorization": f"Bearer {settings.sms_api_key}"},
+        timeout=10.0,
+    ).raise_for_status()
+
+
+SENDERS = {"EMAIL": _send_email, "SMS_DLT": _send_sms, "IN_APP": lambda item: None}
+
+
+def dispatch_pending_notifications(db: Session, limit: int = 50) -> Dict[str, int]:
+    """Sends queued notifications that are due, with up to 3 attempts each."""
+    now = datetime.now(timezone.utc)
+    due = [NotificationQueue.status == "QUEUED", NotificationQueue.next_retry_at <= now]
+    ids = [row.id for row in db.query(NotificationQueue.id).filter(*due).order_by(NotificationQueue.id).limit(limit)]
+    counts = {"processed": 0, "sent": 0, "dry_run": 0, "failed": 0}
+    for item_id in ids:
+        # One transaction per message, and a lock so that two servers never send the same one.
+        item = (
+            db.query(NotificationQueue)
+            .filter(NotificationQueue.id == item_id, *due)
+            .populate_existing()
+            .with_for_update(skip_locked=True)
+            .first()
+        )
+        if not item:
+            continue
+        item.attempts += 1
+        item.last_error = None
+        try:
+            SENDERS[item.channel](item)
+        except _NotConfigured as exc:
+            item.status = "DRY_RUN"
+            item.last_error = str(exc)
+            counts["dry_run"] += 1
+        except Exception as exc:  # any provider failure is retried later
+            item.status = "FAILED" if item.attempts >= 3 else "QUEUED"
+            item.last_error = f"{type(exc).__name__}: {exc}"[:500]
+            item.next_retry_at = now + timedelta(minutes=5 * item.attempts)
+            counts["failed"] += 1
+        else:
+            item.status = "SENT"
+            item.sent_at = datetime.now(timezone.utc)
+            counts["sent"] += 1
+        counts["processed"] += 1
+        db.commit()
+    return counts
+
+
+def run_scheduled_alerts() -> None:
+    """One background round. With several servers, only the one that gets the lock scans."""
+    with SessionLocal() as db:
+        # The lock lasts until the scan commits.
+        if engine.dialect.name != "postgresql" or db.scalar(select(func.pg_try_advisory_xact_lock(SCAN_LOCK_ID))):
+            scan_statutory_alerts(db)
+        db.rollback()
+        dispatch_pending_notifications(db)

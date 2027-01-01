@@ -349,6 +349,88 @@ class LiveDataConnector {
     });
   }
 
+  toNumber(value) {
+    if (value === null || value === undefined || String(value).trim() === "") return null;
+    const n = Number(String(value).replace(/,/g, ""));
+    return Number.isFinite(n) ? n : null;
+  }
+
+  /**
+   * Maps a status from the file to a parcel state. An unknown or missing status is a plain
+   * candidate parcel: it is never assumed to be cleared or paid.
+   */
+  toParcelState(rawStatus, courtStay) {
+    const raw = String(rawStatus || "").toLowerCase().replace(/[\s_\-]/g, "");
+    if (courtStay === true || /injunct|stay|court/.test(raw)) return "InjunctionImposed";
+    if (/possession/.test(raw)) return "PossessionConfirmed";
+    if (/constructionready|^ready$|^clear(ed)?$/.test(raw)) return "ConstructionReady";
+    const known = ["Candidate", "Notified", "UnderObjection", "Declared", "Awarded", "PaymentPending", "Quarantined"];
+    return known.find(k => k.toLowerCase() === raw) || "Candidate";
+  }
+
+  /**
+   * Builds one parcel. Whatever the file does not say stays null.
+   */
+  buildParcel(parcelId, src) {
+    const area = this.toNumber(src.area_sqm);
+    const state = this.toParcelState(src.state, src.court_stay);
+    const wkt = src.boundary_wkt && String(src.boundary_wkt).includes("POLYGON") ? src.boundary_wkt : null;
+    return {
+      parcel_id: parcelId,
+      ulpin: src.ulpin || null,
+      survey_number: src.survey_number ? String(src.survey_number) : null,
+      sub_division: src.sub_division || "1",
+      village: src.village || "",
+      taluk: src.taluk || "",
+      district: src.district || "",
+      chainage_start_km: this.toNumber(src.chainage_start_km),
+      chainage_end_km: this.toNumber(src.chainage_end_km),
+      polygon_area_sqm: area,
+      ror_area_sqm: this.toNumber(src.ror_area_sqm) ?? area,
+      owner_name: src.owner_name || null,
+      state: state,
+      sanctioned_amount_inr: this.toNumber(src.sanctioned_amount_inr) ?? 0,
+      disbursed_amount_inr: this.toNumber(src.disbursed_amount_inr) ?? 0,
+      bank_utr: src.bank_utr || null,
+      court_stay: state === "InjunctionImposed",
+      boundary_wkt: wkt
+    };
+  }
+
+  /**
+   * The corridor views cannot place a parcel without these values.
+   */
+  isUsableParcel(p) {
+    const start = this.toNumber(p.chainage_start_km);
+    const end = this.toNumber(p.chainage_end_km);
+    return Boolean(p.survey_number) && this.toNumber(p.polygon_area_sqm ?? p.area_sqm) > 0 &&
+      start !== null && end !== null && end > start;
+  }
+
+  outerRings(geometry) {
+    if (!geometry || !Array.isArray(geometry.coordinates)) return [];
+    if (geometry.type === "Polygon") return geometry.coordinates.slice(0, 1);
+    if (geometry.type === "MultiPolygon") return geometry.coordinates.map(poly => poly[0]);
+    return [];
+  }
+
+  /**
+   * Display estimate of polygon area on a sphere. The server measures the official figure.
+   */
+  geometryAreaSqm(geometry) {
+    const rad = Math.PI / 180;
+    const ringArea = (ring) => {
+      let sum = 0;
+      for (let i = 0; i < ring.length - 1; i++) {
+        sum += (ring[i + 1][0] - ring[i][0]) * rad * (2 + Math.sin(ring[i][1] * rad) + Math.sin(ring[i + 1][1] * rad));
+      }
+      return Math.abs(sum * 6371008.8 * 6371008.8 / 2);
+    };
+    const polygons = geometry.type === "MultiPolygon" ? geometry.coordinates : [geometry.coordinates];
+    return Math.round(polygons.reduce((total, rings) =>
+      total + ringArea(rings[0]) - rings.slice(1).reduce((holes, r) => holes + ringArea(r), 0), 0));
+  }
+
   /**
    * Robust CSV Parser supporting quotes, commas, and automatic column mapping
    */
@@ -381,89 +463,51 @@ class LiveDataConnector {
     const headers = parseRow(lines[0]).map(h => h.toLowerCase().replace(/[\s_\-\.]/g, ""));
     const dataRows = lines.slice(1).map(parseRow);
 
-    // Dynamic column index resolution
+    // Exact header names win. Long keywords may also match part of a header.
     const findIdx = (keywords) => {
-      return headers.findIndex(h => keywords.some(k => h.includes(k)));
+      for (const k of keywords) {
+        const exact = headers.indexOf(k);
+        if (exact >= 0) return exact;
+      }
+      return headers.findIndex(h => keywords.some(k => k.length >= 5 && h.includes(k)));
     };
 
-    const idxSurvey = findIdx(["survey", "syno", "khasra", "gat", "parcelid", "id"]);
-    const idxOwner = findIdx(["owner", "claimant", "khatedar", "farmer", "name"]);
+    const idxSurvey = findIdx(["survey", "surveynumber", "surveyno", "syno", "khasra", "gat", "gatno", "parcelid", "id"]);
+    const idxSubDivision = findIdx(["subdivision", "hissa"]);
+    const idxUlpin = findIdx(["ulpin", "bhuaadhaar"]);
+    const idxOwner = findIdx(["owner", "ownername", "claimant", "khatedar", "farmer", "name"]);
     const idxVillage = findIdx(["village", "mouza", "gaon"]);
     const idxTaluk = findIdx(["taluk", "tehsil"]);
     const idxDistrict = findIdx(["district", "zila"]);
-    const idxArea = findIdx(["areasqm", "sqm", "area", "hectares", "ha", "sqft"]);
-    const idxChStart = findIdx(["chainagestart", "chstart", "kmstart", "startkm", "fromkm"]);
-    const idxChEnd = findIdx(["chainageend", "chend", "kmend", "endkm", "tokm"]);
-    const idxAmount = findIdx(["sanctioned", "award", "compensation", "amount", "value", "inr"]);
-    const idxState = findIdx(["state", "status", "stage", "clearance"]);
-    const idxLat = findIdx(["lat", "latitude", "y"]);
-    const idxLng = findIdx(["lng", "lon", "long", "longitude", "x"]);
-    const idxWkt = findIdx(["wkt", "geometry", "polygon", "boundary"]);
+    const idxAreaSqm = findIdx(["areasqm", "sqm", "area"]);
+    const idxAreaHa = findIdx(["areaha", "hectares", "hectare", "ha"]);
+    const idxChStart = findIdx(["chainagestartkm", "chainagestart", "chstart", "kmstart", "startkm", "fromkm"]);
+    const idxChEnd = findIdx(["chainageendkm", "chainageend", "chend", "kmend", "endkm", "tokm"]);
+    const idxSanctioned = findIdx(["sanctionedamountinr", "sanctioned", "award", "compensation", "amount"]);
+    const idxDisbursed = findIdx(["disbursedamountinr", "disbursed", "paid"]);
+    const idxUtr = findIdx(["utr", "utrnumber", "bankutr"]);
+    const idxState = findIdx(["status", "statestatus", "stage", "clearance", "state"]);
+    const idxWkt = findIdx(["wkt", "boundarywkt", "geometry", "polygon", "boundary"]);
 
-    const parcels = [];
-    let currentKm = 0.0;
-
-    dataRows.forEach((row, i) => {
-      if (row.length <= 1 && !row[0]) return;
-
-      const survey = idxSurvey >= 0 && row[idxSurvey] ? row[idxSurvey] : `${100 + i + 1}`;
-      const owner = idxOwner >= 0 && row[idxOwner] ? row[idxOwner] : `Landowner ${i + 1}`;
-      const village = idxVillage >= 0 && row[idxVillage] ? row[idxVillage] : "Demo Village";
-      const taluk = idxTaluk >= 0 && row[idxTaluk] ? row[idxTaluk] : "Central Taluk";
-      const district = idxDistrict >= 0 && row[idxDistrict] ? row[idxDistrict] : "Acquisition District";
-      
-      let areaSqm = idxArea >= 0 && parseFloat(row[idxArea]) ? parseFloat(row[idxArea]) : 25000.0;
-      // If area is in hectares (< 100 usually), convert to sq.m
-      if (areaSqm < 100) areaSqm = areaSqm * 10000.0;
-
-      let chStart = idxChStart >= 0 && !isNaN(parseFloat(row[idxChStart])) ? parseFloat(row[idxChStart]) : currentKm;
-      let chEnd = idxChEnd >= 0 && !isNaN(parseFloat(row[idxChEnd])) ? parseFloat(row[idxChEnd]) : chStart + 2.5;
-      currentKm = chEnd;
-
-      const amount = idxAmount >= 0 && parseFloat(row[idxAmount]) ? parseFloat(row[idxAmount]) : areaSqm * 1500;
-      
-      // Determine state
-      let state = "ConstructionReady";
-      if (idxState >= 0 && row[idxState]) {
-        const rawState = row[idxState].toLowerCase();
-        if (rawState.includes("injunct") || rawState.includes("stay") || rawState.includes("court")) {
-          state = "InjunctionImposed";
-        } else if (rawState.includes("possession") || rawState.includes("confirm")) {
-          state = "PossessionConfirmed";
-        } else if (rawState.includes("clear") || rawState.includes("ready")) {
-          state = "ConstructionReady";
-        }
-      }
-
-      // Geo coordinates / WKT
-      let wkt = idxWkt >= 0 && row[idxWkt] ? row[idxWkt] : null;
-      const lat = idxLat >= 0 && parseFloat(row[idxLat]) ? parseFloat(row[idxLat]) : 13.25 + (i * 0.015);
-      const lng = idxLng >= 0 && parseFloat(row[idxLng]) ? parseFloat(row[idxLng]) : 77.70 + (i * 0.02);
-
-      if (!wkt || !wkt.includes("POLYGON")) {
-        const d = 0.0015;
-        wkt = `POLYGON((${lng - d} ${lat - d}, ${lng + d} ${lat - d}, ${lng + d} ${lat + d}, ${lng - d} ${lat + d}, ${lng - d} ${lat - d}))`;
-      }
-
-      parcels.push({
-        parcel_id: 1000 + i + 1,
-        ulpin: `99${(100000000000 + i).toString().slice(0, 12)}`,
-        survey_number: survey,
-        sub_division: "1",
-        village: village,
-        taluk: taluk,
-        district: district,
-        chainage_start_km: chStart,
-        chainage_end_km: chEnd,
-        polygon_area_sqm: areaSqm,
-        ror_area_sqm: areaSqm,
-        owner_name: owner,
-        state: state,
-        sanctioned_amount_inr: amount,
-        disbursed_amount_inr: state === "ConstructionReady" ? amount : 0,
-        bank_utr: state === "ConstructionReady" ? `LIVE${Date.now()}${i}` : null,
-        court_stay: state === "InjunctionImposed",
-        boundary_wkt: wkt
+    const parcels = dataRows.map((row, i) => {
+      const cell = (idx) => (idx >= 0 && row[idx] ? row[idx] : null);
+      const areaHa = this.toNumber(cell(idxAreaHa));
+      return this.buildParcel(1000 + i + 1, {
+        survey_number: cell(idxSurvey),
+        sub_division: cell(idxSubDivision),
+        ulpin: cell(idxUlpin),
+        owner_name: cell(idxOwner),
+        village: cell(idxVillage),
+        taluk: cell(idxTaluk),
+        district: cell(idxDistrict),
+        area_sqm: areaHa !== null ? areaHa * 10000 : cell(idxAreaSqm),
+        chainage_start_km: cell(idxChStart),
+        chainage_end_km: cell(idxChEnd),
+        sanctioned_amount_inr: cell(idxSanctioned),
+        disbursed_amount_inr: cell(idxDisbursed),
+        bank_utr: cell(idxUtr),
+        state: cell(idxState),
+        boundary_wkt: cell(idxWkt)
       });
     });
 
@@ -480,57 +524,20 @@ class LiveDataConnector {
       throw new Error("No GeoJSON features found in file/payload.");
     }
 
-    const parcels = [];
-    let cumulativeKm = 0.0;
-
-    features.forEach((feat, i) => {
-      const geom = feat.geometry;
+    const parcels = features.map((feat, i) => {
       const props = feat.properties || {};
-
-      let wkt = "";
-      if (geom && geom.type === "Polygon" && geom.coordinates && geom.coordinates[0]) {
-        const coords = geom.coordinates[0].map(c => `${c[0]} ${c[1]}`).join(", ");
-        wkt = `POLYGON((${coords}))`;
-      } else if (geom && geom.type === "Point") {
-        const lng = geom.coordinates[0];
-        const lat = geom.coordinates[1];
-        const d = 0.0015;
-        wkt = `POLYGON((${lng - d} ${lat - d}, ${lng + d} ${lat - d}, ${lng + d} ${lat + d}, ${lng - d} ${lat + d}, ${lng - d} ${lat - d}))`;
-      } else {
-        const lat = 13.25 + (i * 0.015);
-        const lng = 77.70 + (i * 0.02);
-        wkt = `POLYGON((${lng} ${lat}, ${lng + 0.002} ${lat}, ${lng + 0.002} ${lat + 0.002}, ${lng} ${lat + 0.002}, ${lng} ${lat}))`;
-      }
-
-      const survey = props.survey_number || props.khasra || props.survey || props.id || `${200 + i + 1}`;
-      const owner = props.owner_name || props.owner || props.khatedar || props.name || `Landowner ${i + 1}`;
-      const area = parseFloat(props.area_sqm || props.area || props.polygon_area_sqm) || 30000.0;
-      const chStart = parseFloat(props.chainage_start_km || props.start_km) || cumulativeKm;
-      const chEnd = parseFloat(props.chainage_end_km || props.end_km) || (chStart + 3.0);
-      cumulativeKm = chEnd;
-
-      const state = props.state || (props.court_stay ? "InjunctionImposed" : "ConstructionReady");
-      const amount = parseFloat(props.sanctioned_amount_inr || props.amount) || area * 1600;
-
-      parcels.push({
-        parcel_id: 2000 + i + 1,
-        ulpin: `88${(200000000000 + i).toString().slice(0, 12)}`,
-        survey_number: survey,
-        sub_division: props.sub_division || "1",
-        village: props.village || "GeoJSON Region",
-        taluk: props.taluk || "Survey Division",
-        district: props.district || "Project Territory",
-        chainage_start_km: chStart,
-        chainage_end_km: chEnd,
-        polygon_area_sqm: area,
-        ror_area_sqm: area,
-        owner_name: owner,
-        state: state,
-        sanctioned_amount_inr: amount,
-        disbursed_amount_inr: state === "ConstructionReady" ? amount : 0,
-        bank_utr: state === "ConstructionReady" ? `GEO${Date.now()}${i}` : null,
-        court_stay: state === "InjunctionImposed",
-        boundary_wkt: wkt
+      const rings = this.outerRings(feat.geometry);
+      return this.buildParcel(2000 + i + 1, {
+        ...props,
+        survey_number: props.survey_number || props.khasra || props.survey || props.id,
+        owner_name: props.owner_name || props.owner || props.khatedar,
+        area_sqm: props.area_sqm || props.polygon_area_sqm || props.area || (rings.length ? this.geometryAreaSqm(feat.geometry) : null),
+        chainage_start_km: props.chainage_start_km ?? props.start_km,
+        chainage_end_km: props.chainage_end_km ?? props.end_km,
+        sanctioned_amount_inr: props.sanctioned_amount_inr || props.amount,
+        state: props.state_status || props.status || props.state,
+        // The map draws one ring per parcel.
+        boundary_wkt: rings.length ? `POLYGON((${rings[0].map(c => `${c[0]} ${c[1]}`).join(", ")}))` : null
       });
     });
 
@@ -582,32 +589,27 @@ class LiveDataConnector {
       }
     }
 
+    const rowsInFile = parsedParcels.length;
+    parsedParcels = parsedParcels.filter(p => p && this.isUsableParcel(p));
+    const skippedCount = rowsInFile - parsedParcels.length;
     if (!parsedParcels.length) {
-      throw new Error("Zero parcels extracted from source payload.");
+      throw new Error("No usable parcels found. Each row needs a survey number, an area, and start and end chainage.");
     }
 
     // Determine corridor length
     const maxEndKm = Math.max(...parsedParcels.map(p => p.chainage_end_km || 0));
     if (maxEndKm > 0) alignmentLength = maxEndKm;
 
-    // Compute simple RFC 6234 SHA-256 fingerprint
-    let hash = 0;
-    for (let i = 0; i < trimmed.length; i++) {
-      hash = (hash * 31 + trimmed.charCodeAt(i)) >>> 0;
-    }
-    const sha256Hex = hash.toString(16).padStart(16, "0").repeat(4).slice(0, 64);
-
     // Apply to DHARTI control plane
     if (window.dataStore) {
       window.dataStore.parcels = parsedParcels;
       window.dataStore.project.project_name = projectName;
       window.dataStore.project.alignment_length_km = alignmentLength;
-      window.dataStore.project.statutory_act = "RFCTLARR Act, 2013 / Live Verified Ingestion";
 
       // Append immutable bitemporal audit entry
       window.dataStore.appendAudit(
         "LiveExternalDatasetIngested",
-        `Ingested ${parsedParcels.length} parcels via ${sourceLabel} (SHA-256: ${sha256Hex.slice(0, 16)}..., Latency: ${latencyMs}ms)`
+        `Ingested ${parsedParcels.length} parcels via ${sourceLabel} (${skippedCount} incomplete rows skipped, latency: ${latencyMs}ms)`
       );
     }
 
@@ -617,16 +619,16 @@ class LiveDataConnector {
         window.app.syncIngestedCorridor({
           project_name: projectName,
           alignment_length_km: alignmentLength,
-          source_label: sourceLabel,
-          sha256: sha256Hex
+          source_label: sourceLabel
         }, parsedParcels);
       } else {
         window.app.updateUI();
       }
       window.app.switchTab("cockpit");
       window.app.showNotification(
-        "✅ Successfully Ingested " + parsedParcels.length + " parcels from " + sourceLabel + "! Physical Ribbon, Map & Officer Workflow synchronized.",
-        "success"
+        "Loaded " + parsedParcels.length + " parcels from " + sourceLabel + " into this browser view." +
+          (skippedCount ? " Skipped " + skippedCount + " rows without a survey number, area or chainage." : ""),
+        skippedCount ? "warning" : "success"
       );
     }
 
@@ -635,7 +637,7 @@ class LiveDataConnector {
       parcelsCount: parsedParcels.length,
       projectName: projectName,
       alignmentLengthKm: alignmentLength,
-      sha256: sha256Hex,
+      skippedCount: skippedCount,
       sourceLabel: sourceLabel,
       parcels: parsedParcels
     };
@@ -645,12 +647,12 @@ class LiveDataConnector {
    * Sample CSV Template Generator
    */
   generateSampleCsvTemplate() {
-    return `Survey_No,Owner_Name,Village,Taluk,District,Area_Sqm,Chainage_Start_Km,Chainage_End_Km,Sanctioned_Amount_INR,State,Latitude,Longitude
-101/1,Ramesh Patel,Kapadvanj,Kapadvanj,Kheda,28000,0.0,3.5,42000000,ConstructionReady,23.0210,73.0720
-102/2,Kailashben Shah,Kapadvanj,Kapadvanj,Kheda,19500,3.5,5.8,29250000,ConstructionReady,23.0280,73.0850
-103/1A,Tribhuvandas Parmar,Kathlal,Kapadvanj,Kheda,15000,5.8,7.2,22500000,InjunctionImposed,23.0350,73.0980
-104/3,Pravinbhai Vaghela,Kathlal,Kapadvanj,Kheda,34000,7.2,11.0,51000000,ConstructionReady,23.0450,73.1150
-105/1,Natwarlal Joshi,Kathlal,Kapadvanj,Kheda,22000,11.0,14.0,33000000,PossessionConfirmed,23.0550,73.1300`;
+    return `Survey_No,Owner_Name,Village,Taluk,District,Area_Sqm,Chainage_Start_Km,Chainage_End_Km,Sanctioned_Amount_INR,Status,Boundary_WKT
+101/1,Ramesh Patel,Kapadvanj,Kapadvanj,Kheda,28000,0.0,3.5,42000000,ConstructionReady,"POLYGON((73.071183 23.020245, 73.072817 23.020245, 73.072817 23.021755, 73.071183 23.021755, 73.071183 23.020245))"
+102/2,Kailashben Shah,Kapadvanj,Kapadvanj,Kheda,19500,3.5,5.8,29250000,ConstructionReady,"POLYGON((73.084318 23.027370, 73.085682 23.027370, 73.085682 23.028630, 73.084318 23.028630, 73.084318 23.027370))"
+103/1A,Tribhuvandas Parmar,Kathlal,Kapadvanj,Kheda,15000,5.8,7.2,22500000,InjunctionImposed,"POLYGON((73.097402 23.034447, 73.098598 23.034447, 73.098598 23.035553, 73.097402 23.035553, 73.097402 23.034447))"
+104/3,Pravinbhai Vaghela,Kathlal,Kapadvanj,Kheda,34000,7.2,11.0,51000000,ConstructionReady,"POLYGON((73.114100 23.044168, 73.115900 23.044168, 73.115900 23.045832, 73.114100 23.045832, 73.114100 23.044168))"
+105/1,Natwarlal Joshi,Kathlal,Kapadvanj,Kheda,22000,11.0,14.0,33000000,PossessionConfirmed,"POLYGON((73.129276 23.054330, 73.130724 23.054330, 73.130724 23.055670, 73.129276 23.055670, 73.129276 23.054330))"`;
   }
 
   /**

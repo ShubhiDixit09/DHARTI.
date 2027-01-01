@@ -10,14 +10,17 @@ from __future__ import annotations
 import os
 from datetime import datetime, timedelta, timezone
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.audit import append_audit_event
+from backend.config import settings
 from backend.db.models import (
     Household,
     ObjectionGrievance,
     Parcel,
     ParcelOwner,
+    Payment,
     Project,
     Proposal,
     ProposalStageHistory,
@@ -29,9 +32,48 @@ from backend.security import hash_password
 from backend.workflow import compute_docket_sha256, get_stages
 
 
-def _seed_users(db: Session) -> None:
-    if db.query(User).count() > 0:
+def ensure_bootstrap_admin(db: Session) -> None:
+    """Creates the first administrator on a shared server, from environment variables only."""
+    if not settings.is_deployed or db.query(User).filter(User.role == "ADMIN").count() > 0:
         return
+    email = os.getenv("DHARTI_BOOTSTRAP_ADMIN_EMAIL", "").strip().lower()
+    password = os.getenv("DHARTI_BOOTSTRAP_ADMIN_PASSWORD", "")
+    if not email or len(password) < 12:
+        raise RuntimeError(
+            "No administrator exists. Set DHARTI_BOOTSTRAP_ADMIN_EMAIL and a "
+            "DHARTI_BOOTSTRAP_ADMIN_PASSWORD of at least 12 characters."
+        )
+    admin = User(
+        email=email,
+        full_name="System Administrator",
+        designation="Administrator",
+        password_hash=hash_password(password),
+        role="ADMIN",
+        jurisdiction_level="NATIONAL",
+    )
+    db.add(admin)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()  # another worker created it first
+        return
+    append_audit_event(
+        db,
+        actor_email="system@dharti.local",
+        actor_role="SYSTEM",
+        action="BOOTSTRAP_ADMIN_CREATED",
+        entity_type="USER",
+        entity_id=str(admin.id),
+    )
+    db.commit()
+
+
+def _seed_users(db: Session) -> None:
+    if db.query(User).filter(User.role != "ADMIN").count() > 0:
+        return
+    if settings.is_deployed and len(os.getenv("DHARTI_DEMO_PASSWORD", "")) < 12:
+        # The built-in demo passwords are public in this repository.
+        raise RuntimeError("Set DHARTI_DEMO_PASSWORD (12+ characters) before seeding demo users on a shared server.")
     admin_email = os.getenv("DHARTI_BOOTSTRAP_ADMIN_EMAIL", "admin@dharti.local")
     admin_pw = os.getenv("DHARTI_BOOTSTRAP_ADMIN_PASSWORD", "DhartiAdmin#2026")
     demo_pw = os.getenv("DHARTI_DEMO_PASSWORD", "DhartiDemo#2026")
@@ -114,6 +156,8 @@ def _seed_users(db: Session) -> None:
             phone_masked="XXXXXX0007",
         ),
     ]
+    if db.query(User).filter(User.role == "ADMIN").count() > 0:
+        users = [u for u in users if u.role != "ADMIN"]
     db.add_all(users)
     db.flush()
 
@@ -328,6 +372,21 @@ def seed_database(db: Session) -> None:
             )
     db.flush()
 
+    # Paid totals are always derived from payments, so the demo parcels need matching ones.
+    for paid in db.query(Parcel).filter(Parcel.disbursed_amount_inr > 0).all():
+        db.add(
+            Payment(
+                mandate_id=f"SYN-MANDATE-{paid.parcel_code}",
+                project_id=paid.project_id,
+                parcel_id=paid.id,
+                owner_name="Demo Beneficiary (Synthetic)",
+                sanctioned_amount_inr=paid.sanctioned_amount_inr,
+                disbursed_amount_inr=paid.disbursed_amount_inr,
+                status="SETTLED",
+                settled_at=now,
+            )
+        )
+
     # Affected & Displaced Households + R&R Entitlements
     hh1 = Household(
         household_code="SYN-HH-001",
@@ -372,7 +431,7 @@ def seed_database(db: Session) -> None:
         StatutoryNotification(
             project_id="SYN-HWY-KA-001",
             statutory_act="NH_ACT_1956",
-            section_code="SEC_3A",
+            section_code="SEC3A_PRELIM",
             notification_ref="SYN-SO-2026-0001",
             title="Synthetic Sec 3A Preliminary Notice",
             notified_area_ha=14.4,

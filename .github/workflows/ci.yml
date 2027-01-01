@@ -22,6 +22,16 @@ jobs:
   backend-api:
     name: FastAPI Backend & Security Tests
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_DB: dharti_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 12
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -33,7 +43,11 @@ jobs:
           pip install -r requirements.txt pytest
       - name: Compile C++ shared library for backend bridge
         run: make all
-      - name: Run pytest suite
+      - name: Run pytest suite on SQLite
+        run: python -m pytest tests/python -v
+      - name: Run pytest suite on PostgreSQL + PostGIS
+        env:
+          TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/dharti_test
         run: python -m pytest tests/python -v
 
   frontend-checks:

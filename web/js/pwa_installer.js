@@ -7,10 +7,12 @@
 (function () {
   let deferredPrompt = null;
 
-  // 1. Service Worker Management (Bypassed on localhost to prevent stale cache blocking)
+  // 1. Service Worker Management (not on localhost, where it hides changes, nor in the Android app, which
+  // already carries these files)
   const isLocalhost = (location.hostname === 'localhost' || location.hostname === '127.0.0.1');
+  const isNativeApp = navigator.userAgent.includes('DHARTI_NATIVE_APP');
   if ('serviceWorker' in navigator) {
-    if (isLocalhost) {
+    if (isLocalhost || isNativeApp) {
       navigator.serviceWorker.getRegistrations().then((registrations) => {
         for (const reg of registrations) {
           reg.unregister();

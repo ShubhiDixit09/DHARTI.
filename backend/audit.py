@@ -12,12 +12,13 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from backend.db.models import AuditLogEntry
+from backend.db.models import AuditHead, AuditLogEntry
 
-# RFC 6234 SHA-256 of "GENESIS:DHARTI_CONTROL_PLANE_V2"
-GENESIS_HASH = "b99877a1f3c95f97e291d1d4f6a4b5c49b0d92c46e4c17a9c8e2b2f8d7a610c1"
+GENESIS_HASH = hashlib.sha256(b"GENESIS:DHARTI_CONTROL_PLANE_V2").hexdigest()
 
 
 def _compute_entry_hash(
@@ -47,6 +48,39 @@ def _compute_entry_hash(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def ensure_audit_head(db: Session) -> None:
+    """Creates the chain-tip row if it is missing, adopting any entries already logged."""
+    if db.get(AuditHead, 1) is not None:
+        return
+    last = db.query(AuditLogEntry).order_by(AuditLogEntry.sequence_no.desc()).first()
+    db.add(
+        AuditHead(
+            id=1,
+            last_sequence_no=last.sequence_no if last else 0,
+            last_entry_hash=last.entry_hash if last else GENESIS_HASH,
+        )
+    )
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()  # another worker created it first
+
+
+def _lock_head(db: Session) -> tuple[int, str]:
+    # A no-op UPDATE takes the write lock on PostgreSQL (row) and SQLite (database).
+    # It is held until commit, so the read below always sees the real chain tip.
+    locked = db.execute(
+        update(AuditHead)
+        .where(AuditHead.id == 1)
+        .values(last_sequence_no=AuditHead.last_sequence_no)
+        .execution_options(synchronize_session=False)
+    )
+    if locked.rowcount != 1:
+        raise RuntimeError("Audit chain head is missing; run init_db() before writing audit events.")
+    row = db.execute(select(AuditHead.last_sequence_no, AuditHead.last_entry_hash).where(AuditHead.id == 1)).one()
+    return row.last_sequence_no, row.last_entry_hash
+
+
 def append_audit_event(
     db: Session,
     *,
@@ -59,9 +93,8 @@ def append_audit_event(
     ip_address: Optional[str] = None,
     details: Optional[Dict[str, Any]] = None,
 ) -> AuditLogEntry:
-    last = db.query(AuditLogEntry).order_by(AuditLogEntry.sequence_no.desc()).first()
-    seq = (last.sequence_no + 1) if last else 1
-    prev_hash = last.entry_hash if last else GENESIS_HASH
+    last_seq, prev_hash = _lock_head(db)
+    seq = last_seq + 1
     recorded_at = datetime.now(timezone.utc).replace(microsecond=0)
     details_json = json.dumps(details or {}, sort_keys=True, ensure_ascii=False)
     entry_hash = _compute_entry_hash(
@@ -91,11 +124,26 @@ def append_audit_event(
     )
     db.add(entry)
     db.flush()
+    db.execute(
+        update(AuditHead)
+        .where(AuditHead.id == 1)
+        .values(last_sequence_no=seq, last_entry_hash=entry_hash)
+        .execution_options(synchronize_session=False)
+    )
     return entry
 
 
 def verify_audit_chain(db: Session) -> Dict[str, Any]:
-    entries = db.query(AuditLogEntry).order_by(AuditLogEntry.sequence_no.asc()).all()
+    # Read the tip first: entries committed while the log is being read are then ignored.
+    head = db.execute(select(AuditHead.last_sequence_no, AuditHead.last_entry_hash).where(AuditHead.id == 1)).one_or_none()
+    if head is None:
+        return {"valid": False, "checked_count": 0, "reason": "Audit chain head record is missing."}
+    entries = (
+        db.query(AuditLogEntry)
+        .filter(AuditLogEntry.sequence_no <= head.last_sequence_no)
+        .order_by(AuditLogEntry.sequence_no.asc())
+        .all()
+    )
     expected_prev = GENESIS_HASH
     for idx, ev in enumerate(entries, start=1):
         if ev.sequence_no != idx:
@@ -135,6 +183,14 @@ def verify_audit_chain(db: Session) -> Dict[str, Any]:
                 "reason": "SHA-256 content hash mismatch (record tampering detected).",
             }
         expected_prev = ev.entry_hash
+
+    if len(entries) != head.last_sequence_no or expected_prev != head.last_entry_hash:
+        return {
+            "valid": False,
+            "checked_count": len(entries),
+            "broken_at_sequence": len(entries) + 1,
+            "reason": "Newest audit entries are missing or do not match the recorded chain head.",
+        }
 
     return {
         "valid": True,

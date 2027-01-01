@@ -11,6 +11,7 @@ import io
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from backend.db.models import Household, Parcel, Project, RnREntitlement
@@ -51,23 +52,41 @@ def compute_mis_summary(
         "rnr_disbursed_count": 0,
     }
 
-    for p in projects:
-        parcels = db.query(Parcel).filter(Parcel.project_id == p.project_id).all()
-        hhs = db.query(Household).filter(Household.project_id == p.project_id).all()
-        hh_ids = [h.id for h in hhs]
-        rnr_done = (
-            db.query(RnREntitlement)
-            .filter(RnREntitlement.household_id.in_(hh_ids), RnREntitlement.status == "DISBURSED")
-            .count()
-            if hh_ids
-            else 0
-        )
+    def count_if(condition):
+        return func.sum(case((condition, 1), else_=0))
 
-        p_ready = sum(1 for x in parcels if x.state_status in ("ConstructionReady", "PossessionHandedOver"))
-        p_stay = sum(1 for x in parcels if x.has_court_stay)
-        p_sanc = sum(x.sanctioned_amount_inr for x in parcels)
-        p_disb = sum(x.disbursed_amount_inr for x in parcels)
-        p_disp = sum(1 for h in hhs if h.is_displaced)
+    ids = [p.project_id for p in projects]
+    parcel_figures = {
+        pid: figures
+        for pid, *figures in db.query(
+            Parcel.project_id,
+            func.count(),
+            count_if(Parcel.state_status.in_(("ConstructionReady", "PossessionHandedOver"))),
+            count_if(Parcel.has_court_stay.is_(True)),
+            func.sum(Parcel.sanctioned_amount_inr),
+            func.sum(Parcel.disbursed_amount_inr),
+        )
+        .filter(Parcel.project_id.in_(ids))
+        .group_by(Parcel.project_id)
+    }
+    household_figures = {
+        pid: figures
+        for pid, *figures in db.query(Household.project_id, func.count(), count_if(Household.is_displaced.is_(True)))
+        .filter(Household.project_id.in_(ids))
+        .group_by(Household.project_id)
+    }
+    rnr_figures = {
+        pid: count
+        for pid, count in db.query(Household.project_id, func.count())
+        .join(RnREntitlement, RnREntitlement.household_id == Household.id)
+        .filter(Household.project_id.in_(ids), RnREntitlement.status == "DISBURSED")
+        .group_by(Household.project_id)
+    }
+
+    for p in projects:
+        parcels_count, p_ready, p_stay, p_sanc, p_disb = parcel_figures.get(p.project_id, (0, 0, 0, 0.0, 0.0))
+        household_count, p_disp = household_figures.get(p.project_id, (0, 0))
+        rnr_done = rnr_figures.get(p.project_id, 0)
 
         row = {
             "project_id": p.project_id,
@@ -80,19 +99,19 @@ def compute_mis_summary(
             "target_area_ha": round(p.target_area_ha, 2),
             "notified_area_ha": round(p.notified_area_ha, 2),
             "acquired_area_ha": round(p.acquired_area_ha, 2),
-            "parcels_count": len(parcels),
+            "parcels_count": parcels_count,
             "ready_parcels": p_ready,
             "court_stay_parcels": p_stay,
             "sanctioned_inr": round(p_sanc, 2),
             "disbursed_inr": round(p_disb, 2),
-            "affected_households": len(hhs),
+            "affected_households": household_count,
             "displaced_households": p_disp,
             "rnr_disbursed_count": rnr_done,
             "is_synthetic": p.is_synthetic,
         }
         rows.append(row)
 
-        totals["parcels_count"] += len(parcels)
+        totals["parcels_count"] += parcels_count
         totals["ready_parcels"] += p_ready
         totals["court_stay_parcels"] += p_stay
         totals["target_area_ha"] = round(totals["target_area_ha"] + p.target_area_ha, 2)
@@ -100,7 +119,7 @@ def compute_mis_summary(
         totals["acquired_area_ha"] = round(totals["acquired_area_ha"] + p.acquired_area_ha, 2)
         totals["sanctioned_inr"] = round(totals["sanctioned_inr"] + p_sanc, 2)
         totals["disbursed_inr"] = round(totals["disbursed_inr"] + p_disb, 2)
-        totals["affected_households"] += len(hhs)
+        totals["affected_households"] += household_count
         totals["displaced_households"] += p_disp
         totals["rnr_disbursed_count"] += rnr_done
 

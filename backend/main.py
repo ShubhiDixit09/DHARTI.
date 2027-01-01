@@ -15,22 +15,26 @@ Replaces the legacy Python SimpleHTTPRequestHandler demo server with:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import sys
 import time
 import uuid
+from collections import defaultdict
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
+from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -39,7 +43,12 @@ if str(ROOT_DIR) not in sys.path:
 
 from scripts.cxx_engine import cxx_bridge  # noqa: E402
 
-from backend.alerts import dispatch_pending_notifications, enqueue_notification, scan_statutory_alerts
+from backend.alerts import (
+    dispatch_pending_notifications,
+    enqueue_notification,
+    run_scheduled_alerts,
+    scan_statutory_alerts,
+)
 from backend.audit import append_audit_event, verify_audit_chain
 from backend.config import settings
 from backend.connectors import list_adapters, probe_external_url, test_configured_database
@@ -59,24 +68,33 @@ from backend.db.models import (
     RnREntitlement,
     User,
 )
-from backend.db.seed import seed_database
+from backend.db.seed import ensure_bootstrap_admin, seed_database
 from backend.db.session import SessionLocal, get_db, init_db
 from backend.imports import import_geojson, import_kml, import_pfms_csv, import_ror_csv
+from backend.assistant import router as assistant_router
+from backend.drafting import router as drafting_router
+from backend.places_api import find_district, router as places_router
+from backend.grievance_api import router as grievance_router
+from backend.lifecycle import as_utc
+from backend.lifecycle_api import authorized_project, router as lifecycle_router
 from backend.reports import compute_mis_summary, render_mis_csv, render_mis_pdf
 from backend.security import (
+    PERSONAL_DATA_ROLES,
     check_jurisdiction,
+    client_ip,
     create_session,
     enforce_jurisdiction,
     get_current_user,
     get_optional_user,
     hash_password,
     mask_identifier,
+    jurisdiction_clause,
     rate_limiter,
     require_roles,
     revoke_session,
     verify_password,
 )
-from backend.vault import retrieve_document_bytes, store_document_version
+from backend.vault import VaultUnavailableError, retrieve_document_bytes, store_document_version
 from backend.workflow import (
     WORKFLOW_DEFINITIONS,
     compute_docket_sha256,
@@ -91,9 +109,23 @@ logging.basicConfig(level=logging.INFO, format="%(message)s")
 audit_logger = logging.getLogger("dharti.http")
 
 
+async def alert_loop(minutes: int) -> None:
+    while True:
+        try:
+            await asyncio.to_thread(run_scheduled_alerts)
+        except Exception as exc:  # one bad round must not stop the next one
+            audit_logger.warning(json.dumps({"event": "ALERT_SCAN_FAILED", "detail": type(exc).__name__}))
+        await asyncio.sleep(minutes * 60)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    settings.validate()
     init_db()
+    with SessionLocal() as db:
+        ensure_bootstrap_admin(db)
+    if settings.vault_problem:
+        audit_logger.warning(json.dumps({"event": "VAULT_NOT_READY", "detail": settings.vault_problem}))
     if settings.allow_dev_seed and not settings.is_production:
         db = SessionLocal()
         try:
@@ -101,7 +133,10 @@ async def lifespan(_app: FastAPI):
             scan_statutory_alerts(db)
         finally:
             db.close()
+    scanner = asyncio.create_task(alert_loop(settings.alert_scan_minutes)) if settings.alert_scan_minutes > 0 else None
     yield
+    if scanner:
+        scanner.cancel()
 
 
 app = FastAPI(
@@ -109,6 +144,12 @@ app = FastAPI(
     version=settings.app_version,
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(VaultUnavailableError)
+async def vault_unavailable_handler(request: Request, exc: VaultUnavailableError):
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
 
 # Strict CORS allowlist (never defaults to '*')
 app.add_middleware(
@@ -123,13 +164,13 @@ app.add_middleware(
 @app.middleware("http")
 async def security_and_rate_limit_middleware(request: Request, call_next):
     t0 = time.perf_counter()
-    client_ip = request.client.host if request.client else "unknown"
+    ip = client_ip(request) or "unknown"
     path = request.url.path
 
     # Sliding-window rate limit (exempt health check)
     if path.startswith("/api/") and path != "/api/health":
         limit = settings.auth_rate_limit_rpm if path.startswith("/api/auth/") else settings.rate_limit_rpm
-        if not rate_limiter.allow(f"{client_ip}:{path.startswith('/api/auth/')}", limit=limit):
+        if not rate_limiter.allow(f"{ip}:{path.startswith('/api/auth/')}", limit=limit):
             return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded. Retry later."})
 
     response = await call_next(request)
@@ -142,7 +183,7 @@ async def security_and_rate_limit_middleware(request: Request, call_next):
     response.headers["Permissions-Policy"] = "camera=(self), geolocation=(self)"
     if path.startswith(("/js/", "/css/")) or path == "/":
         response.headers["Cache-Control"] = "no-cache"
-    if settings.is_production:
+    if settings.is_deployed:
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
 
     if path.startswith("/api/"):
@@ -155,7 +196,7 @@ async def security_and_rate_limit_middleware(request: Request, call_next):
                     "path": path,
                     "status": response.status_code,
                     "latency_ms": elapsed_ms,
-                    "client_ip": client_ip,
+                    "client_ip": ip,
                 }
             )
         )
@@ -231,6 +272,11 @@ class FieldSurveySyncItem(BaseModel):
     photo_document_id: Optional[int] = None
 
 
+class FieldSurveyDecision(BaseModel):
+    decision: Literal["ACCEPTED", "REJECTED"]
+    reason: str = Field(min_length=3, max_length=1000)
+
+
 class NotificationEnqueueRequest(BaseModel):
     channel: str
     recipient: str
@@ -251,11 +297,28 @@ class ConnectorServiceTestRequest(BaseModel):
 # Serialization Helpers
 # ---------------------------------------------------------------------------
 
+def _in_project_jurisdiction(user: User):
+    return jurisdiction_clause(user, state=Project.state, district=Project.district, project_id=Project.project_id)
+
+
+def _by_key(rows, key: str) -> Dict[int, list]:
+    """Groups child rows by their parent's id, so a list needs one query and not one per parent."""
+    grouped: Dict[int, list] = defaultdict(list)
+    for row in rows:
+        grouped[getattr(row, key)].append(row)
+    return grouped
+
+
 def _serialize_project(db: Session, p: Project) -> Dict[str, Any]:
-    parcels = db.query(Parcel).filter(Parcel.project_id == p.project_id).all()
+    parcels = (
+        db.query(Parcel.id, Parcel.chainage_start_km, Parcel.chainage_end_km, Parcel.state_status, Parcel.has_court_stay)
+        .filter(Parcel.project_id == p.project_id)
+        .all()
+    )
     intervals = [
         (pa.id, pa.chainage_start_km, pa.chainage_end_km, 1 if pa.state_status in ("ConstructionReady", "PossessionHandedOver") else 0)
         for pa in parcels
+        if pa.chainage_start_km is not None and pa.chainage_end_km is not None
     ]
     pci_res = cxx_bridge.compute_pci(p.alignment_length_km, intervals) if (intervals and p.alignment_length_km > 0) else {"pci_percent": 0.0, "max_continuous_frontage_km": 0.0}
     stays = sum(1 for pa in parcels if pa.has_court_stay)
@@ -273,6 +336,8 @@ def _serialize_project(db: Session, p: Project) -> Dict[str, Any]:
         "state": p.state,
         "district": p.district,
         "taluk": p.taluk,
+        "state_lgd_code": p.state_lgd_code,
+        "district_lgd_code": p.district_lgd_code,
         "alignment_length_km": p.alignment_length_km,
         "target_area_ha": p.target_area_ha,
         "notified_area_ha": p.notified_area_ha,
@@ -364,6 +429,7 @@ def health(db: Session = Depends(get_db)):
         "data_residency_region": settings.data_residency_region,
         "database_connected": db_ok,
         "database_dialect": db.bind.dialect.name if db.bind else "unknown",
+        "document_storage_ready": not settings.vault_problem,
         "cxx_native_active": cxx_bridge.loaded,
         "cxx_library_path": cxx_bridge.library_path,
         "timestamp": time.time(),
@@ -411,7 +477,7 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
     user = db.query(User).filter(User.email == payload.email.strip().lower(), User.is_active.is_(True)).first()
     if not user or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
-    ip = request.client.host if request.client else None
+    ip = client_ip(request)
     token = create_session(db, user, ip_address=ip, user_agent=request.headers.get("User-Agent"))
     append_audit_event(
         db,
@@ -429,7 +495,7 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
         token,
         httponly=True,
         samesite="lax",
-        secure=settings.is_production,
+        secure=settings.is_deployed,
         max_age=settings.session_ttl_hours * 3600,
     )
     return {
@@ -506,11 +572,18 @@ def register_user(
         action="USER_CREATED",
         entity_type="USER",
         entity_id=str(user.id),
-        ip_address=request.client.host if request.client else None,
+        ip_address=client_ip(request),
         details={"email": email, "role": user.role, "jurisdiction_level": user.jurisdiction_level},
     )
     db.commit()
     return {"id": user.id, "email": user.email, "role": user.role}
+
+
+app.include_router(lifecycle_router)
+app.include_router(grievance_router)
+app.include_router(assistant_router)
+app.include_router(places_router)
+app.include_router(drafting_router)
 
 
 # ---------------------------------------------------------------------------
@@ -548,9 +621,15 @@ def get_project_parcels(
     if user:
         enforce_jurisdiction(user, state=proj.state, district=proj.district, project_id=proj.project_id)
     parcels = db.query(Parcel).filter(Parcel.project_id == project_id).order_by(Parcel.chainage_start_km.asc()).all()
+    # Landowner details are personal data: shown to responsible officials only.
+    show_owners = bool(user and user.role in PERSONAL_DATA_ROLES)
+    owners_of = _by_key(
+        db.query(ParcelOwner).join(Parcel, Parcel.id == ParcelOwner.parcel_id).filter(Parcel.project_id == project_id),
+        "parcel_id",
+    )
     out = []
     for pa in parcels:
-        owners = db.query(ParcelOwner).filter(ParcelOwner.parcel_id == pa.id).all()
+        owners = owners_of.get(pa.id, [])
         out.append(
             {
                 "id": pa.id,
@@ -558,6 +637,10 @@ def get_project_parcels(
                 "ulpin": pa.ulpin,
                 "survey_number": pa.survey_number,
                 "sub_division": pa.sub_division,
+                "village": pa.village,
+                "village_lgd_code": pa.village_lgd_code,
+                "taluk": pa.taluk,
+                "district": pa.district,
                 "chainage_start_km": pa.chainage_start_km,
                 "chainage_end_km": pa.chainage_end_km,
                 "carriageway_side": pa.carriageway_side,
@@ -573,6 +656,8 @@ def get_project_parcels(
                 "possession_status": pa.possession_status,
                 "data_origin": pa.data_origin,
                 "is_synthetic": pa.is_synthetic,
+                "updated_at": as_utc(pa.updated_at).isoformat(),
+                "owner_count": len(owners),
                 "owners": [
                     {
                         "owner_name": o.owner_name,
@@ -582,11 +667,12 @@ def get_project_parcels(
                         "bank_account_masked": o.bank_account_masked,
                         "disputed": o.disputed,
                     }
-                    for o in owners
+                    for o in (owners if show_owners else [])
                 ],
             }
         )
-    return {"project_id": project_id, "parcels": out, "count": len(out)}
+    # Sent as is: FastAPI's own conversion takes longer than the query on a large project.
+    return JSONResponse({"project_id": project_id, "parcels": out, "count": len(out)})
 
 
 @app.get("/api/parcels")
@@ -625,16 +711,23 @@ def list_parcels(corridor: Optional[str] = None, db: Session = Depends(get_db)):
 @app.get("/api/households")
 def list_households(
     project_id: Optional[str] = None,
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_roles(PERSONAL_DATA_ROLES)),
     db: Session = Depends(get_db),
 ):
-    q = db.query(Household)
+    q = (
+        db.query(Household)
+        .join(Project, Project.project_id == Household.project_id)
+        .filter(_in_project_jurisdiction(user))
+    )
     if project_id:
         q = q.filter(Household.project_id == project_id)
     hhs = q.all()
+    entitlements_of = _by_key(
+        db.query(RnREntitlement).filter(RnREntitlement.household_id.in_(q.with_entities(Household.id))), "household_id"
+    )
     out = []
     for h in hhs:
-        ents = db.query(RnREntitlement).filter(RnREntitlement.household_id == h.id).all()
+        ents = entitlements_of.get(h.id, [])
         out.append(
             {
                 "household_code": h.household_code,
@@ -687,6 +780,13 @@ def submit_proposal(
     user: User = Depends(require_roles(("REQUIRING_BODY", "MINISTRY_DOLR", "DISTRICT_COLLECTOR", "ADMIN"))),
     db: Session = Depends(get_db),
 ):
+    enforce_jurisdiction(
+        user, state=payload.state, district=payload.district or payload.districts, project_id=payload.project_id
+    )
+    if payload.project_id:
+        linked = authorized_project(db, user, payload.project_id)
+        if linked.state != payload.state.strip():
+            raise HTTPException(status_code=422, detail="The proposal and its linked project are in different states.")
     act = normalize_act(payload.statutory_act)
     stages = get_stages(act)
     first_stage = stages[0]
@@ -695,6 +795,7 @@ def submit_proposal(
     resolved_district = (payload.district or payload.districts or "").strip()
     if not resolved_district:
         raise HTTPException(status_code=422, detail="district is required.")
+    find_district(db, payload.state, resolved_district)
     resolved_corridor = (payload.corridor_code or payload.highway_no or "").strip()
     prop = Proposal(
         docket_id=docket_id,
@@ -731,7 +832,7 @@ def submit_proposal(
         action="PROPOSAL_SUBMITTED",
         entity_type="PROPOSAL",
         entity_id=prop.docket_id,
-        ip_address=request.client.host if request.client else None,
+        ip_address=client_ip(request),
         details={"sector": prop.sector, "statutory_act": prop.statutory_act, "sha256": prop.docket_sha256},
     )
     db.commit()
@@ -747,7 +848,8 @@ def transition_proposal_endpoint(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    prop = db.query(Proposal).filter(Proposal.docket_id == docket_id).first()
+    # Row lock: two officers must not act on the same stage at once.
+    prop = db.query(Proposal).filter(Proposal.docket_id == docket_id).with_for_update().first()
     if not prop:
         raise HTTPException(status_code=404, detail=f"Docket '{docket_id}' not found.")
     enforce_jurisdiction(user, state=prop.state, district=prop.district, project_id=prop.project_id)
@@ -759,7 +861,7 @@ def transition_proposal_endpoint(
             actor=user,
             remarks=payload.remarks,
             target_gate=payload.target_gate,
-            ip_address=request.client.host if request.client else None,
+            ip_address=client_ip(request),
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
@@ -804,7 +906,7 @@ def legacy_scrutiny_endpoint(
     db: Session = Depends(get_db),
 ):
     """Hardened backward-compatible scrutiny route (auth + DB + no gate skipping)."""
-    prop = db.query(Proposal).filter(Proposal.docket_id == payload.docket_id).first()
+    prop = db.query(Proposal).filter(Proposal.docket_id == payload.docket_id).with_for_update().first()
     if not prop:
         raise HTTPException(status_code=404, detail=f"Docket '{payload.docket_id}' not found.")
     enforce_jurisdiction(user, state=prop.state, district=prop.district, project_id=prop.project_id)
@@ -816,7 +918,7 @@ def legacy_scrutiny_endpoint(
             actor=user,
             remarks=payload.remarks,
             target_gate=payload.gate,
-            ip_address=request.client.host if request.client else None,
+            ip_address=client_ip(request),
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
@@ -829,6 +931,36 @@ def legacy_scrutiny_endpoint(
 # Versioned Document Vault
 # ---------------------------------------------------------------------------
 
+DOCUMENT_UPLOAD_ROLES = (
+    "MINISTRY_DOLR", "STATE_REVENUE", "DISTRICT_COLLECTOR", "CALA",
+    "REQUIRING_BODY", "REHAB_OFFICER", "FIELD_SURVEYOR",
+)
+
+
+async def _read_upload(file: UploadFile) -> bytes:
+    limit = settings.vault_max_upload_bytes
+    content = await file.read(limit + 1)
+    if len(content) > limit:
+        raise HTTPException(status_code=413, detail=f"File exceeds the {limit // (1024 * 1024)} MiB upload limit.")
+    return content
+
+
+def _get_authorized_document(db: Session, user: User, doc_uid: str) -> Document:
+    doc = db.query(Document).filter(Document.doc_uid == doc_uid).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    if doc.created_by_user_id != user.id:
+        enforce_jurisdiction(user, state=doc.state, district=doc.district, project_id=doc.project_id)
+    return doc
+
+
+def _require_parcel_in_project(db: Session, parcel_id: int, project_id: Optional[str]) -> Parcel:
+    parcel = db.query(Parcel).filter(Parcel.id == parcel_id, Parcel.project_id == project_id).first()
+    if not parcel:
+        raise HTTPException(status_code=422, detail="parcel_id does not belong to the given project.")
+    return parcel
+
+
 @app.post("/api/documents/upload", status_code=201)
 async def upload_document(
     request: Request,
@@ -839,21 +971,23 @@ async def upload_document(
     parcel_id: Optional[int] = Form(None),
     existing_doc_uid: Optional[str] = Form(None),
     change_note: str = Form("Initial upload"),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_roles(DOCUMENT_UPLOAD_ROLES)),
     db: Session = Depends(get_db),
 ):
-    content = await file.read()
-    state = district = None
-    if project_id:
-        proj = db.query(Project).filter(Project.project_id == project_id).first()
-        if proj:
-            enforce_jurisdiction(user, state=proj.state, district=proj.district, project_id=proj.project_id)
-            state, district = proj.state, proj.district
+    content = await _read_upload(file)
+    # A document without a project belongs to the uploader's own jurisdiction.
+    state, district = user.jurisdiction_state, user.jurisdiction_district
+    if existing_doc_uid:
+        _get_authorized_document(db, user, existing_doc_uid)
+    elif project_id:
+        proj = authorized_project(db, user, project_id)
+        state, district = proj.state, proj.district
+    if parcel_id is not None and not existing_doc_uid:
+        _require_parcel_in_project(db, parcel_id, project_id)
     try:
         doc, ver = store_document_version(
             db,
             filename=file.filename or "document.bin",
-            mime_type=file.content_type or "application/octet-stream",
             content=content,
             title=title or (file.filename or "document"),
             doc_type=doc_type,
@@ -864,7 +998,7 @@ async def upload_document(
             district=district,
             existing_doc_uid=existing_doc_uid,
             change_note=change_note,
-            ip_address=request.client.host if request.client else None,
+            ip_address=client_ip(request),
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
@@ -882,7 +1016,18 @@ async def upload_document(
 
 @app.get("/api/documents")
 def list_documents(project_id: Optional[str] = None, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    q = db.query(Document).order_by(Document.created_at.desc())
+    q = (
+        db.query(Document)
+        .filter(
+            or_(
+                Document.created_by_user_id == user.id,
+                jurisdiction_clause(
+                    user, state=Document.state, district=Document.district, project_id=Document.project_id
+                ),
+            )
+        )
+        .order_by(Document.created_at.desc())
+    )
     if project_id:
         q = q.filter(Document.project_id == project_id)
     docs = q.all()
@@ -903,9 +1048,7 @@ def list_documents(project_id: Optional[str] = None, user: User = Depends(get_cu
 
 @app.get("/api/documents/{doc_uid}/versions")
 def list_document_versions(doc_uid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    doc = db.query(Document).filter(Document.doc_uid == doc_uid).first()
-    if not doc:
-        raise HTTPException(status_code=404, detail="Document not found.")
+    doc = _get_authorized_document(db, user, doc_uid)
     return {
         "doc_uid": doc.doc_uid,
         "versions": [
@@ -932,9 +1075,7 @@ def download_document(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    doc = db.query(Document).filter(Document.doc_uid == doc_uid).first()
-    if not doc:
-        raise HTTPException(status_code=404, detail="Document not found.")
+    doc = _get_authorized_document(db, user, doc_uid)
     target_ver = version or doc.current_version
     ver = db.query(DocumentVersion).filter(DocumentVersion.document_id == doc.id, DocumentVersion.version_number == target_ver).first()
     if not ver:
@@ -944,7 +1085,7 @@ def download_document(
         content=data,
         media_type=ver.mime_type,
         headers={
-            "Content-Disposition": f'attachment; filename="{ver.filename}"',
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(ver.filename)}",
             "X-DHARTI-SHA256": ver.sha256,
         },
     )
@@ -953,14 +1094,6 @@ def download_document(
 # ---------------------------------------------------------------------------
 # Bulk Official-Format Importers (RoR CSV, GeoJSON, KML, PFMS CSV)
 # ---------------------------------------------------------------------------
-
-def _get_authorized_project(db: Session, user: User, project_id: str) -> Project:
-    proj = db.query(Project).filter(Project.project_id == project_id).first()
-    if not proj:
-        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
-    enforce_jurisdiction(user, state=proj.state, district=proj.district, project_id=proj.project_id)
-    return proj
-
 
 def _serialize_job(job: IngestionJob) -> Dict[str, Any]:
     return {
@@ -988,8 +1121,8 @@ async def upload_ror_csv(
     user: User = Depends(require_roles(("STATE_REVENUE", "DISTRICT_COLLECTOR", "CALA", "MINISTRY_DOLR", "ADMIN"))),
     db: Session = Depends(get_db),
 ):
-    proj = _get_authorized_project(db, user, project_id)
-    job = import_ror_csv(db, project=proj, filename=file.filename or "ror.csv", raw_bytes=await file.read(), actor=user, ip_address=request.client.host if request.client else None)
+    proj = authorized_project(db, user, project_id)
+    job = import_ror_csv(db, project=proj, filename=file.filename or "ror.csv", raw_bytes=await _read_upload(file), actor=user, ip_address=client_ip(request))
     return _serialize_job(job)
 
 
@@ -1001,8 +1134,8 @@ async def upload_geojson(
     user: User = Depends(require_roles(("STATE_REVENUE", "DISTRICT_COLLECTOR", "CALA", "FIELD_SURVEYOR", "MINISTRY_DOLR", "ADMIN"))),
     db: Session = Depends(get_db),
 ):
-    proj = _get_authorized_project(db, user, project_id)
-    job = import_geojson(db, project=proj, filename=file.filename or "parcels.geojson", raw_bytes=await file.read(), actor=user, ip_address=request.client.host if request.client else None)
+    proj = authorized_project(db, user, project_id)
+    job = import_geojson(db, project=proj, filename=file.filename or "parcels.geojson", raw_bytes=await _read_upload(file), actor=user, ip_address=client_ip(request))
     return _serialize_job(job)
 
 
@@ -1014,8 +1147,8 @@ async def upload_kml(
     user: User = Depends(require_roles(("STATE_REVENUE", "DISTRICT_COLLECTOR", "CALA", "FIELD_SURVEYOR", "MINISTRY_DOLR", "ADMIN"))),
     db: Session = Depends(get_db),
 ):
-    proj = _get_authorized_project(db, user, project_id)
-    job = import_kml(db, project=proj, filename=file.filename or "alignment.kml", raw_bytes=await file.read(), actor=user, ip_address=request.client.host if request.client else None)
+    proj = authorized_project(db, user, project_id)
+    job = import_kml(db, project=proj, filename=file.filename or "alignment.kml", raw_bytes=await _read_upload(file), actor=user, ip_address=client_ip(request))
     return _serialize_job(job)
 
 
@@ -1027,14 +1160,21 @@ async def upload_pfms_csv(
     user: User = Depends(require_roles(("CALA", "DISTRICT_COLLECTOR", "MINISTRY_DOLR", "ADMIN"))),
     db: Session = Depends(get_db),
 ):
-    proj = _get_authorized_project(db, user, project_id)
-    job = import_pfms_csv(db, project=proj, filename=file.filename or "pfms.csv", raw_bytes=await file.read(), actor=user, ip_address=request.client.host if request.client else None)
+    proj = authorized_project(db, user, project_id)
+    job = import_pfms_csv(db, project=proj, filename=file.filename or "pfms.csv", raw_bytes=await _read_upload(file), actor=user, ip_address=client_ip(request))
     return _serialize_job(job)
 
 
 @app.get("/api/imports/jobs")
 def list_import_jobs(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    jobs = db.query(IngestionJob).order_by(IngestionJob.created_at.desc()).limit(100).all()
+    jobs = (
+        db.query(IngestionJob)
+        .join(Project, Project.project_id == IngestionJob.project_id)
+        .filter(_in_project_jurisdiction(user))
+        .order_by(IngestionJob.created_at.desc())
+        .limit(100)
+        .all()
+    )
     return {"jobs": [_serialize_job(j) for j in jobs]}
 
 
@@ -1084,8 +1224,14 @@ def mis_report(
 # ---------------------------------------------------------------------------
 
 @app.get("/api/alerts")
-def list_alerts(status_filter: Optional[str] = Query(default=None, alias="status"), db: Session = Depends(get_db)):
-    q = db.query(Alert).order_by(Alert.created_at.desc())
+def list_alerts(
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    user: User = Depends(require_roles(PERSONAL_DATA_ROLES)),
+    db: Session = Depends(get_db),
+):
+    q = db.query(Alert).filter(
+        jurisdiction_clause(user, state=Alert.state, district=Alert.district, project_id=Alert.project_id)
+    ).order_by(Alert.created_at.desc())
     if status_filter:
         q = q.filter(Alert.status == status_filter.upper())
     items = q.limit(200).all()
@@ -1107,6 +1253,34 @@ def list_alerts(status_filter: Optional[str] = Query(default=None, alias="status
         ],
         "count": len(items),
     }
+
+
+@app.post("/api/alerts/{alert_id}/acknowledge")
+def acknowledge_alert(
+    alert_id: int,
+    request: Request,
+    user: User = Depends(require_roles(("MINISTRY_DOLR", "STATE_REVENUE", "DISTRICT_COLLECTOR", "CALA", "REHAB_OFFICER"))),
+    db: Session = Depends(get_db),
+):
+    alert = db.get(Alert, alert_id)
+    if not alert:
+        raise HTTPException(status_code=404, detail="Alert not found.")
+    enforce_jurisdiction(user, state=alert.state, district=alert.district, project_id=alert.project_id)
+    if alert.status != "OPEN":
+        raise HTTPException(status_code=409, detail=f"Alert is already {alert.status}.")
+    alert.status = "ACKNOWLEDGED"
+    append_audit_event(
+        db,
+        actor_user_id=user.id,
+        actor_email=user.email,
+        actor_role=user.role,
+        action="ALERT_ACKNOWLEDGED",
+        entity_type="ALERT",
+        entity_id=str(alert.id),
+        ip_address=client_ip(request),
+    )
+    db.commit()
+    return {"id": alert.id, "status": alert.status}
 
 
 @app.post("/api/alerts/scan")
@@ -1139,8 +1313,16 @@ def dispatch_notifications(
 
 
 @app.get("/api/notifications")
-def list_notifications(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    items = db.query(NotificationQueue).order_by(NotificationQueue.created_at.desc()).limit(100).all()
+def list_notifications(user: User = Depends(require_roles(PERSONAL_DATA_ROLES)), db: Session = Depends(get_db)):
+    # Messages that are not tied to an alert have no district, so only national roles see them.
+    items = (
+        db.query(NotificationQueue)
+        .outerjoin(Alert, Alert.id == NotificationQueue.alert_id)
+        .filter(jurisdiction_clause(user, state=Alert.state, district=Alert.district, project_id=Alert.project_id))
+        .order_by(NotificationQueue.created_at.desc())
+        .limit(100)
+        .all()
+    )
     return {
         "notifications": [
             {
@@ -1162,6 +1344,14 @@ def list_notifications(user: User = Depends(get_current_user), db: Session = Dep
 # Offline-First Mobile Field Survey Sync (Idempotent + Conflict Detection)
 # ---------------------------------------------------------------------------
 
+def _parse_timestamp(value: str, field_name: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=422, detail=f"{field_name} must be an ISO 8601 timestamp.")
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
 @app.post("/api/field-surveys", status_code=201)
 def sync_field_survey(
     payload: FieldSurveySyncItem,
@@ -1171,22 +1361,27 @@ def sync_field_survey(
 ):
     existing = db.query(FieldSurvey).filter(FieldSurvey.client_uuid == payload.client_uuid).first()
     if existing:
+        if existing.surveyor_user_id != user.id:
+            raise HTTPException(status_code=409, detail="This survey ID was already used by another officer.")
         # Idempotent replay from offline queue
         return {"idempotent_replay": True, "sync_status": existing.sync_status, "id": existing.id, "client_uuid": existing.client_uuid}
 
-    proj = _get_authorized_project(db, user, payload.project_id)
-    captured = datetime.fromisoformat(payload.captured_at.replace("Z", "+00:00"))
+    proj = authorized_project(db, user, payload.project_id)
+    captured = _parse_timestamp(payload.captured_at, "captured_at")
+    base_dt = _parse_timestamp(payload.base_updated_at, "base_updated_at") if payload.base_updated_at else None
+    parcel = _require_parcel_in_project(db, payload.parcel_id, proj.project_id) if payload.parcel_id is not None else None
+    if payload.photo_document_id is not None:
+        photo = db.get(Document, payload.photo_document_id)
+        if not photo or photo.project_id != proj.project_id:
+            raise HTTPException(status_code=422, detail="photo_document_id does not belong to the given project.")
     sync_status = "SYNCED"
     conflict_reason = None
 
-    if payload.parcel_id and payload.base_updated_at:
-        parcel = db.query(Parcel).filter(Parcel.id == payload.parcel_id).first()
-        if parcel:
-            base_dt = datetime.fromisoformat(payload.base_updated_at.replace("Z", "+00:00"))
-            srv_dt = parcel.updated_at if parcel.updated_at.tzinfo else parcel.updated_at.replace(tzinfo=timezone.utc)
-            if srv_dt > base_dt:
-                sync_status = "CONFLICT"
-                conflict_reason = f"Parcel {parcel.parcel_code} updated on server at {srv_dt.isoformat()} after offline capture baseline."
+    if parcel and base_dt:
+        srv_dt = parcel.updated_at if parcel.updated_at.tzinfo else parcel.updated_at.replace(tzinfo=timezone.utc)
+        if srv_dt > base_dt:
+            sync_status = "CONFLICT"
+            conflict_reason = f"Parcel {parcel.parcel_code} updated on server at {srv_dt.isoformat()} after offline capture baseline."
 
     sv = FieldSurvey(
         client_uuid=payload.client_uuid,
@@ -1202,7 +1397,7 @@ def sync_field_survey(
         remarks=payload.remarks,
         photo_document_id=payload.photo_document_id,
         captured_at=captured,
-        base_updated_at=datetime.fromisoformat(payload.base_updated_at.replace("Z", "+00:00")) if payload.base_updated_at else None,
+        base_updated_at=base_dt,
         sync_status=sync_status,
         conflict_reason=conflict_reason,
     )
@@ -1215,7 +1410,7 @@ def sync_field_survey(
         action="FIELD_SURVEY_SYNCED",
         entity_type="FIELD_SURVEY",
         entity_id=payload.client_uuid,
-        ip_address=request.client.host if request.client else None,
+        ip_address=client_ip(request),
         details={"project_id": proj.project_id, "sync_status": sync_status},
     )
     db.commit()
@@ -1223,9 +1418,45 @@ def sync_field_survey(
     return {"idempotent_replay": False, "id": sv.id, "client_uuid": sv.client_uuid, "sync_status": sv.sync_status, "conflict_reason": sv.conflict_reason}
 
 
+@app.post("/api/field-surveys/{client_uuid}/resolve")
+def resolve_field_survey(
+    client_uuid: str,
+    payload: FieldSurveyDecision,
+    request: Request,
+    user: User = Depends(require_roles(("CALA", "DISTRICT_COLLECTOR"))),
+    db: Session = Depends(get_db),
+):
+    """Closes a sync conflict: keep the survey as evidence, or set it aside. The parcel itself is not changed."""
+    sv = db.query(FieldSurvey).filter(FieldSurvey.client_uuid == client_uuid).with_for_update().first()
+    if not sv:
+        raise HTTPException(status_code=404, detail="Field survey not found.")
+    authorized_project(db, user, sv.project_id)
+    if sv.sync_status != "CONFLICT":
+        raise HTTPException(status_code=409, detail="This survey has no open conflict.")
+    sv.sync_status = payload.decision
+    append_audit_event(
+        db,
+        actor_user_id=user.id,
+        actor_email=user.email,
+        actor_role=user.role,
+        action=f"FIELD_SURVEY_{payload.decision}",
+        entity_type="FIELD_SURVEY",
+        entity_id=client_uuid,
+        ip_address=client_ip(request),
+        details={"reason": payload.reason},
+    )
+    db.commit()
+    return {"client_uuid": client_uuid, "sync_status": sv.sync_status}
+
+
 @app.get("/api/field-surveys")
 def list_field_surveys(project_id: Optional[str] = None, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    q = db.query(FieldSurvey).order_by(FieldSurvey.synced_at.desc())
+    q = (
+        db.query(FieldSurvey)
+        .join(Project, Project.project_id == FieldSurvey.project_id)
+        .filter(_in_project_jurisdiction(user))
+        .order_by(FieldSurvey.synced_at.desc())
+    )
     if project_id:
         q = q.filter(FieldSurvey.project_id == project_id)
     rows = q.limit(200).all()
@@ -1240,6 +1471,8 @@ def list_field_surveys(project_id: Optional[str] = None, user: User = Depends(ge
                 "latitude": s.latitude,
                 "longitude": s.longitude,
                 "gps_accuracy_m": s.gps_accuracy_m,
+                "measured_area_sqm": s.measured_area_sqm,
+                "remarks": s.remarks,
                 "possession_observed": s.possession_observed,
                 "sync_status": s.sync_status,
                 "conflict_reason": s.conflict_reason,
@@ -1280,7 +1513,10 @@ def list_audit_events(
 
 
 @app.get("/api/audit/verify")
-def verify_audit_endpoint(db: Session = Depends(get_db)):
+def verify_audit_endpoint(
+    user: User = Depends(require_roles(("AUDITOR_CAG", "MINISTRY_DOLR"))),
+    db: Session = Depends(get_db),
+):
     return verify_audit_chain(db)
 
 
@@ -1294,7 +1530,10 @@ def get_adapters():
 
 
 @app.post("/api/connectors/test-db")
-def connector_test_db(payload: ConnectorDbTestRequest):
+def connector_test_db(payload: ConnectorDbTestRequest, user: Optional[User] = Depends(get_optional_user)):
+    # Connecting to a caller-supplied database is an administrator action.
+    if payload.url and (not user or user.role != "ADMIN"):
+        raise HTTPException(status_code=403, detail="Only an administrator can test a custom database URL.")
     return test_configured_database(payload.url)
 
 
@@ -1439,8 +1678,13 @@ if settings.web_dir.exists():
         app.mount("/downloads", StaticFiles(directory=str(settings.web_dir / "downloads")), name="downloads")
 
     @app.get("/")
+    @app.get("/index.html")  # where the installed web app starts
     def serve_index():
         return FileResponse(str(settings.web_dir / "index.html"))
+
+    @app.get("/service-worker.js")
+    def serve_service_worker():
+        return FileResponse(str(settings.web_dir / "service-worker.js"), headers={"Cache-Control": "no-cache"})
 
     @app.get("/manifest.json")
     def serve_manifest():

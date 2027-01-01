@@ -713,6 +713,7 @@ class DataStore {
   loadCorridor(projectId) {
     if (NATIONAL_CORRIDORS_DATA[projectId]) {
       const data = NATIONAL_CORRIDORS_DATA[projectId];
+      this.isLive = false;
       this.currentCorridorId = projectId;
       this.project = JSON.parse(JSON.stringify(data.metadata));
       this.parcels = JSON.parse(JSON.stringify(data.parcels));

@@ -14,6 +14,8 @@
 class KisanPortalManager {
   constructor() {
     this.modal = null;
+    this.projectId = "";  // empty: the example corridor
+    this.liveParcels = [];
     this.selectedSurvey = "118/2A";
     this.grievanceLedger = [
       {
@@ -151,6 +153,8 @@ class KisanPortalManager {
     const searchInp = document.getElementById("kisan-search-survey-input");
     if (searchInp) searchInp.value = surveyNo;
 
+    this.loadProjects();
+
     // Render dynamic survey pills for the active corridor
     this.renderActiveCorridorPills();
 
@@ -159,6 +163,78 @@ class KisanPortalManager {
       this.modal.style.display = "flex";
       this.renderParcelDetails(this.selectedSurvey);
     }
+  }
+
+  api(path, json) {
+    const options = json ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(json) } : {};
+    return fetch((window.DHARTI_API_URL || "").replace(/\/$/, "") + path, options).then(async res => {
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(CaseWorkspace.errorText(body.detail, res.status));
+      return body;
+    });
+  }
+
+  async loadProjects() {
+    const select = document.getElementById("kisan-project-select");
+    if (!select || this.projectsLoaded) return;
+    try {
+      const { projects } = await this.api("/api/projects");
+      this.projectsLoaded = true;
+      projects.forEach(p => select.add(new Option(`${p.project_name} (${p.district})${p.is_synthetic ? " [demo]" : ""}`, p.project_id)));
+    } catch (e) {
+      console.warn("[Kisan Seva] Projects could not be loaded:", e.message);
+    }
+  }
+
+  async chooseProject(projectId) {
+    this.projectId = projectId;
+    this.liveParcels = [];
+    if (projectId) {
+      try {
+        this.liveParcels = (await this.api(`/api/parcels?corridor=${encodeURIComponent(projectId)}`)).parcels;
+      } catch (e) {
+        window.app.showNotification(e.message, "error");
+      }
+    }
+    const pills = document.querySelector(".kisan-survey-pills-bar");
+    if (pills) pills.style.display = projectId ? "none" : "";
+    const search = document.getElementById("kisan-search-survey-input");
+    const first = this.liveParcels[0];
+    this.selectedSurvey = projectId ? (first ? first.survey_number : "") : "118/2A";
+    if (search) search.value = this.selectedSurvey;
+    this.renderParcelDetails(this.selectedSurvey);
+    this.renderGrievanceList();
+  }
+
+  /** Only what the database holds. Anything it does not hold reads "Not recorded". */
+  renderLiveParcel(surveyNo) {
+    const wanted = String(surveyNo || "").trim().toLowerCase();
+    const p = this.liveParcels.find(x => [x.survey_number, x.ulpin, x.parcel_code].some(v => String(v || "").toLowerCase() === wanted));
+    const set = (id, text) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = text;
+    };
+    const crore = v => `₹ ${(v / 1e7).toFixed(2)} Cr`;
+    const none = "Not recorded";
+    const area = p && (p.ror_area_sqm || p.polygon_area_sqm);
+    set("kisan-res-survey-title", p ? `Survey No. ${p.survey_number}` : `Survey No. ${surveyNo || ""} (Not found)`);
+    set("kisan-res-ulpin", p && p.ulpin ? p.ulpin : none);
+    set("kisan-res-khatedar", p ? "Hidden for privacy" : none);
+    set("kisan-res-village", p ? p.parcel_code : "Check the survey number and the project");
+    set("kisan-res-stage", p ? p.state_status.replace(/([a-z])([A-Z])/g, "$1 $2") : none);
+    set("kisan-res-total-area", none);
+    set("kisan-res-acq-area", area ? `${(area / 10000).toFixed(2)} Ha (${area.toLocaleString("en-IN")} sq.m)` : none);
+    set("kisan-res-residual-area", none);
+    set("kisan-res-award-amount", p && p.sanctioned_amount_inr > 0 ? crore(p.sanctioned_amount_inr) : none);
+    set("kisan-res-payment-status", p && p.sanctioned_amount_inr > 0 ? `${crore(p.disbursed_amount_inr)} paid` : none);
+    set("kisan-res-kcc-badge", "Ask the Tehsil office about loans against the remaining land.");
+    const badge = document.getElementById("kisan-res-kcc-badge");
+    if (badge) badge.className = "kisan-cert-badge-warning";
+    const stay = document.getElementById("kisan-res-stay-alert");
+    if (stay) stay.style.display = p && p.has_court_stay ? "block" : "none";
+    set("kisan-res-stay-ref", "Recorded by the district office");
+    const seal = document.getElementById("kisan-res-cxx-seal");
+    if (seal) seal.remove();
   }
 
   renderActiveCorridorPills() {
@@ -238,6 +314,24 @@ class KisanPortalManager {
       });
     });
 
+    const projectSelect = document.getElementById("kisan-project-select");
+    if (projectSelect) projectSelect.addEventListener("change", () => this.chooseProject(projectSelect.value));
+    const trackForm = document.getElementById("kisan-track-form");
+    if (trackForm) {
+      trackForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const out = document.getElementById("kisan-track-result");
+        try {
+          const g = await this.api("/api/grievances/track", {
+            grievance_ref: trackForm.elements.ref.value, phone: trackForm.elements.phone.value
+          });
+          out.textContent = `${g.grievance_ref}: ${g.status.replace("_", " ")}. ${g.reply ? `Reply on ${g.replied_on}: ${g.reply}` : `A reply is due by ${g.reply_due_on}.`}`;
+        } catch (err) {
+          out.textContent = err.message;
+        }
+      });
+    }
+
     // Grievance submission form
     const form = document.getElementById("kisan-grievance-form");
     if (form) {
@@ -257,6 +351,7 @@ class KisanPortalManager {
   }
 
   renderParcelDetails(surveyNo) {
+    if (this.projectId) return this.renderLiveParcel(surveyNo);
     let data = this.parcelsDb[surveyNo];
 
     // Search active dataStore parcels across all real corridors
@@ -282,8 +377,8 @@ class KisanPortalManager {
 
         data = {
           survey: `${match.survey_number}/${match.sub_division || '1'}`,
-          ulpin: match.ulpin || "99000000000000",
-          khatedar: `${match.owner_name} (${match.khata_number || 'Khata Verified'})`,
+          ulpin: match.ulpin || "Not provided",
+          khatedar: `${match.owner_name || 'Not provided'} (${match.khata_number || 'Khata not provided'})`,
           village: `${match.village || proj.district || 'Corridor Sector'}, ${match.taluk || proj.district || 'Taluk'}`,
           stageHindi: isReady 
             ? "कब्जा पूर्ण / निर्माण हेतु तैयार (Possession Handed Over)"
@@ -294,7 +389,7 @@ class KisanPortalManager {
           residualAreaSqm: resArea,
           awardAmountCr: awardCr,
           paymentStatus: match.payment_status === "SUCCESS" 
-            ? `100% PFMS DBT Disbursed (UTR: ${match.bank_utr || 'VERIFIED'})` 
+            ? `100% PFMS DBT Disbursed (UTR: ${match.bank_utr || 'not provided'})` 
             : `₹${awardCr.toFixed(2)} Cr In Judicial / Escrow Custody`,
           paymentClass: match.payment_status === "SUCCESS" ? "text-success" : "text-danger",
           courtStay: isStay,
@@ -426,6 +521,25 @@ class KisanPortalManager {
     }
   }
 
+  async sendGrievance(claimant, phone, category, desc) {
+    const button = document.querySelector("#kisan-grievance-form button[type=submit]");
+    button.disabled = true;
+    try {
+      const filed = await this.api("/api/grievances", {
+        project_id: this.projectId, survey_number: this.selectedSurvey || null,
+        applicant_name: claimant, phone, category, description: desc
+      });
+      document.getElementById("kisan-grievance-form").reset();
+      document.getElementById("kisan-track-result").textContent =
+        `Your grievance is filed. Note this reference: ${filed.grievance_ref}. A reply is due by ${filed.reply_due_on}.`;
+      window.app.showNotification(`Grievance filed. Reference: ${filed.grievance_ref}`, "success");
+    } catch (e) {
+      window.app.showNotification(e.message, "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   submitGrievance() {
     const claimantInp = document.getElementById("kisan-grv-name");
     const phoneInp = document.getElementById("kisan-grv-phone");
@@ -437,7 +551,9 @@ class KisanPortalManager {
     const category = catInp ? catInp.value : "General Inquiry";
     const desc = descInp ? descInp.value.trim() : "";
 
-    const randomId = "GRV-2026-" + Math.floor(1000 + Math.random() * 9000);
+    if (this.projectId) return this.sendGrievance(claimant, phone, category, desc);
+
+    const randomId = "EXAMPLE-" + Math.floor(1000 + Math.random() * 9000);
     const newEntry = {
       id: randomId,
       survey: this.selectedSurvey,
@@ -446,7 +562,7 @@ class KisanPortalManager {
       category: category,
       status: "LODGED_ACKNOWLEDGED",
       officer: "Dr. Raghavendra Swamy, KAS (CALA Devanahalli)",
-      hearingDate: "Statutory SLA: 15 working days resolution"
+      hearingDate: "Example only"
     };
 
     this.grievanceLedger.unshift(newEntry);
@@ -457,9 +573,7 @@ class KisanPortalManager {
     if (descInp) descInp.value = "";
 
     if (window.app && window.app.showNotification) {
-      window.app.showNotification(`Grievance registered successfully! Docket ID: ${randomId}`, "success");
-    } else {
-      alert(`Grievance registered successfully! Docket ID: ${randomId}`);
+      window.app.showNotification("Example only: nothing was sent. Choose your project above to file a real grievance.", "info");
     }
   }
 
@@ -467,7 +581,11 @@ class KisanPortalManager {
     const listEl = document.getElementById("kisan-grievance-history-list");
     if (!listEl) return;
 
-    let html = "";
+    if (this.projectId) {
+      listEl.textContent = "Use your reference and phone number below to see the reply to your grievance.";
+      return;
+    }
+    let html = `<p class="example-data-note">Example entries</p>`;
     this.grievanceLedger.forEach(g => {
       const isResolved = g.status === "RESOLVED";
       const badgeCls = isResolved ? "badge-success" : "badge-warning";
@@ -478,7 +596,7 @@ class KisanPortalManager {
             <span class="chart-badge ${badgeCls}">${g.status}</span>
           </div>
           <div class="kisan-grv-body">
-            <strong>${g.claimant}</strong> &bull; Sy No. ${g.survey} &bull; ${g.category}
+            <strong>${escapeHtml(g.claimant)}</strong> &bull; Sy No. ${escapeHtml(g.survey)} &bull; ${escapeHtml(g.category)}
             <div class="text-xs text-muted" style="margin-top: 4px;">
               Officer Assigned: <strong>${g.officer}</strong> | Date: ${g.date}
             </div>

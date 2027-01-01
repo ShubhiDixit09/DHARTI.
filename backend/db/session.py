@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
-from typing import Generator
+from typing import AsyncGenerator
 
+from fastapi import HTTPException
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.config import settings
 from backend.db.models import Base
+
+REQUEST_CONNECTIONS = 15
 
 
 def _normalize_db_url(url: str) -> str:
@@ -45,7 +50,7 @@ def _build_engine(url: str):
         norm_url,
         pool_pre_ping=True,
         pool_size=5,
-        max_overflow=10,
+        max_overflow=REQUEST_CONNECTIONS,  # leaves 5 for the alert scanner and startup
         future=True,
     )
 
@@ -55,12 +60,39 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expi
 
 
 def init_db() -> None:
-    Base.metadata.create_all(bind=engine)
+    """Brings the schema up to date: Alembic on PostgreSQL, create_all on local SQLite."""
+    if engine.dialect.name == "postgresql":
+        from alembic import command
+        from alembic.config import Config
+
+        cfg = Config()
+        cfg.set_main_option("script_location", str(Path(__file__).resolve().parent / "migrations"))
+        command.upgrade(cfg, "head")
+    else:
+        Base.metadata.create_all(bind=engine)
+
+    from backend.audit import ensure_audit_head
+
+    with SessionLocal() as db:
+        ensure_audit_head(db)
 
 
-def get_db() -> Generator[Session, None, None]:
-    db = SessionLocal()
+# A request keeps its connection from the login check to the end of the handler, and each of those steps
+# needs a worker thread. Without this limit, requests waiting for a connection take every thread, the ones
+# holding connections cannot finish, and the server stops answering.
+_request_slots = asyncio.Semaphore(REQUEST_CONNECTIONS)
+
+
+async def get_db() -> AsyncGenerator[Session, None]:
     try:
-        yield db
+        await asyncio.wait_for(_request_slots.acquire(), timeout=20)
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=503, detail="The server is busy. Try again in a moment.")
+    try:
+        db = SessionLocal()
+        try:
+            yield db
+        finally:
+            await run_in_threadpool(db.close)
     finally:
-        db.close()
+        _request_slots.release()

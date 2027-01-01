@@ -342,6 +342,7 @@ class DashboardChartsManager {
     const project = (window.dataStore && window.dataStore.project) ? window.dataStore.project : null;
 
     if (!parcels.length) return;
+    const live = window.dataStore.isLive === true;
 
     // --- 1. Stage Funnel Update ---
     if (this.stageChart) {
@@ -353,7 +354,7 @@ class DashboardChartsManager {
         stageCounts.sec3a++;
         stageAreasHa.sec3a += ha;
 
-        if (p.state !== "Candidate") {
+        if (live ? ["Declared", "Awarded", "ConstructionReady"].includes(p.state) : p.state !== "Candidate") {
           stageCounts.sec3d++;
           stageAreasHa.sec3d += ha;
         }
@@ -410,7 +411,7 @@ class DashboardChartsManager {
 
         if (p.court_stay) {
           frozenTotal += (sanctioned - disbursed);
-        } else if (p.payment_status === "AWAITING_CLEARANCE") {
+        } else if (p.payment_status === "AWAITING_CLEARANCE" || live) {
           queuedTotal += (sanctioned - disbursed);
         } else if (p.payment_status === "REJECTED_FROZEN") {
           courtEscrowTotal += (sanctioned - disbursed);
@@ -436,7 +437,8 @@ class DashboardChartsManager {
     }
 
     // --- 3. National 5-Corridor Benchmark Update ---
-    if (this.nationalChart && window.DHARTI_LIVE_EVIDENCE && window.DHARTI_LIVE_EVIDENCE.projects) {
+    if (live) this.updateFromServer();
+    else if (this.nationalChart && window.DHARTI_LIVE_EVIDENCE && window.DHARTI_LIVE_EVIDENCE.projects) {
       const projs = window.DHARTI_LIVE_EVIDENCE.projects;
       const currentPciData = (typeof PCIEngine !== "undefined" && PCIEngine.computePCI) 
         ? PCIEngine.computePCI(parcels, (project ? project.alignment_length_km : 12.0))
@@ -463,7 +465,7 @@ class DashboardChartsManager {
     }
 
     // --- 4. Statutory Velocity Progression Update ---
-    if (this.velocityChart) {
+    if (this.velocityChart && !live) {
       const readyParcels = parcels.filter(p => p.state === "ConstructionReady");
       const readyKm = readyParcels.reduce((sum, p) => sum + (p.chainage_end_km - p.chainage_start_km), 0);
       const totalKm = project ? project.alignment_length_km : 12.0;
@@ -472,6 +474,44 @@ class DashboardChartsManager {
       this.velocityChart.data.datasets[0].data = curData;
       this.velocityChart.update();
     }
+  }
+
+  /** Open cases most likely to be late, in place of the example timeline. */
+  async showRisks() {
+    const card = document.getElementById("card-chart-velocity");
+    if (!card) return;
+    card.querySelector(".chart-card-title").textContent = "Delay Risk";
+    card.querySelector(".chart-card-sub").textContent = "Open cases in your area, most at risk first";
+    const { forecasts } = await window.caseWorkspace.request("/api/forecasts").catch(() => ({ forecasts: [] }));
+    let list = card.querySelector(".risk-list");
+    if (!list) {
+      const wrap = card.querySelector(".chart-canvas-wrapper");
+      wrap.querySelector("canvas").style.display = "none";
+      wrap.insertAdjacentHTML("beforeend", `<ul class="risk-list"></ul>`);
+      list = wrap.querySelector(".risk-list");
+    }
+    list.innerHTML = forecasts.slice(0, 8).map(f => `
+      <li><span class="risk-tag risk-${escapeHtml(f.risk)}">${escapeHtml(f.risk)}</span><b>${escapeHtml(f.project_name)}</b>, ${escapeHtml(f.stage_label)}<br>${f.reasons.map(escapeHtml).join(" ")}</li>`).join("")
+      || "<li>No open cases to show. Sign in to see the cases of your area.</li>";
+  }
+
+  /** Compares the projects in the database. The example corridors are not shown with a real case. */
+  async updateFromServer() {
+    this.showRisks();
+    if (!this.nationalChart) return;
+    const res = await fetch(`${(window.DHARTI_API_URL || "").replace(/\/$/, "")}/api/dashboard/summary`, { credentials: "include" }).catch(() => null);
+    const projects = res && res.ok ? (await res.json()).projects.slice(0, 8) : [];
+    const percent = (part, whole) => whole > 0 ? Number((100 * part / whole).toFixed(1)) : 0;
+    const card = document.getElementById("card-chart-national");
+    card.querySelector(".chart-card-title").textContent = "Projects in the Database";
+    card.querySelector(".chart-card-sub").textContent = "Possession and payment progress of each project";
+    const colours = this.nationalChart.data.datasets.map(d => d.backgroundColor);
+    this.nationalChart.data.labels = projects.map(p => p.project_id);
+    this.nationalChart.data.datasets = [
+      { label: "Parcels in possession (%)", data: projects.map(p => percent(p.ready_parcels, p.parcels_count)), backgroundColor: colours[0], borderRadius: 4, barPercentage: 0.7 },
+      { label: "Compensation paid (%)", data: projects.map(p => percent(p.disbursed_inr, p.sanctioned_inr)), backgroundColor: colours[1], borderRadius: 4, barPercentage: 0.7 }
+    ];
+    this.nationalChart.update();
   }
 
   /* -------------------------------------------------------------------------- */

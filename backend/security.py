@@ -15,6 +15,7 @@ from typing import Deque, Dict, Optional, Sequence
 from urllib.parse import urlparse
 
 from fastapi import Depends, HTTPException, Request, status
+from sqlalchemy import and_, false, func, true
 from sqlalchemy.orm import Session
 
 from backend.config import settings
@@ -160,6 +161,39 @@ def enforce_jurisdiction(user: User, state: Optional[str] = None, district: Opti
         )
 
 
+def jurisdiction_clause(user: User, *, state, district, project_id):
+    """SQL version of check_jurisdiction, for filtering list queries."""
+    if user.role in ("ADMIN", "MINISTRY_DOLR", "AUDITOR_CAG") or user.jurisdiction_level == "NATIONAL":
+        return true()
+
+    def same(column, value):
+        return func.lower(func.trim(column)) == value.strip().lower()
+
+    if user.jurisdiction_level == "STATE" and user.jurisdiction_state:
+        return same(state, user.jurisdiction_state)
+    if user.jurisdiction_level == "DISTRICT" and user.jurisdiction_district:
+        district_ok = same(district, user.jurisdiction_district)
+        return and_(same(state, user.jurisdiction_state), district_ok) if user.jurisdiction_state else district_ok
+    if user.jurisdiction_level == "PROJECT" and user.jurisdiction_project_id:
+        return project_id == user.jurisdiction_project_id
+    return false()
+
+
+# Officials whose duties need landowner and family details.
+PERSONAL_DATA_ROLES = (
+    "ADMIN", "MINISTRY_DOLR", "STATE_REVENUE", "DISTRICT_COLLECTOR", "CALA",
+    "REHAB_OFFICER", "FIELD_SURVEYOR", "AUDITOR_CAG",
+)
+
+
+def client_ip(request: Request) -> Optional[str]:
+    if settings.client_ip_header:
+        forwarded = request.headers.get(settings.client_ip_header, "").strip()
+        if forwarded:
+            return forwarded[:64]
+    return request.client.host if request.client else None
+
+
 # ---------------------------------------------------------------------------
 # DPDP Act 2023 / Rules 2025 Masking Helpers
 # ---------------------------------------------------------------------------
@@ -272,6 +306,9 @@ class SlidingWindowRateLimiter:
         now = time.monotonic()
         cutoff = now - window_seconds
         with self._lock:
+            if len(self._buckets) > 10000:  # forget visitors who left
+                for old in [k for k, b in self._buckets.items() if not b or b[-1] < cutoff]:
+                    del self._buckets[old]
             dq = self._buckets[key]
             while dq and dq[0] < cutoff:
                 dq.popleft()

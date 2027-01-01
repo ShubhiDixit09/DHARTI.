@@ -41,7 +41,7 @@
   </script>
 
   <!-- Light Theme Design System -->
-  <link rel="stylesheet" href="css/styles.css?v=0.32.57">
+  <link rel="stylesheet" href="css/styles.css?v=0.39.0">
   <script src="js/api_config.js?v=1"></script>
 </head>
 <body>
@@ -234,7 +234,7 @@
                   <div class="hdr-tool-details">
                     <div class="hdr-tool-top-row">
                       <span class="hdr-tool-name">NyayaBot Studio</span>
-                      <span class="hdr-tool-pill" style="background: #eef2ff; color: #4338ca; border: 1px solid #c7d2fe;">ReAct Drafting</span>
+                      <span class="hdr-tool-pill" style="background: #eef2ff; color: #4338ca; border: 1px solid #c7d2fe;">Legal Drafts</span>
                     </div>
                     <div class="hdr-tool-sub">Statutory Petitions, Section 15/64 Objections &amp; Citation Verifier</div>
                     <div class="hdr-tool-action">Launch Legal Studio ➔</div>
@@ -2040,6 +2040,9 @@
       <div class="calc-modal-body">
         <!-- Search bar -->
         <div class="kisan-search-banner">
+          <label class="kisan-project-pick">परियोजना (Project):
+            <select id="kisan-project-select" class="calc-select-input"><option value="">Example corridor</option></select>
+          </label>
           <div class="kisan-search-row">
             <span style="font-size: 1.25rem;">🔍</span>
             <input type="text" id="kisan-search-survey-input" class="kisan-search-input" placeholder="खसरा / सर्वे नंबर दर्ज करें (e.g. 118/2A, 116/1, 117/3B)..." value="118/2A">
@@ -2128,7 +2131,7 @@
             <div class="kisan-dossier-card">
               <h4 style="margin: 0 0 10px 0; color: #002147; font-size: 0.98rem;">⚖️ नागरिक शिकायत एवं निवारण प्रकोष्ठ (Grievance Desk)</h4>
               <p class="text-xs text-muted" style="margin-bottom: 12px;">
-                CALA एवं जिला कलेक्टर कार्यालय को सीधा आवेदन प्रेषित करें। समाधान की वैधानिक सीमा: 15 कार्यदिवस।
+                CALA एवं जिला कलेक्टर कार्यालय को सीधा आवेदन प्रेषित करें। उत्तर देने का लक्ष्य: 15 दिन।
               </p>
 
               <form id="kisan-grievance-form">
@@ -2137,7 +2140,7 @@
                   <input type="text" id="kisan-grv-name" class="calc-input-text" placeholder="अपना नाम दर्ज करें..." required>
                 </div>
                 <div class="calc-field-row">
-                  <label>मोबाइल नंबर (Aadhaar-Linked Mobile):</label>
+                  <label>मोबाइल नंबर (Mobile number):</label>
                   <input type="tel" id="kisan-grv-phone" class="calc-input-text" placeholder="10-digit mobile number..." required>
                 </div>
                 <div class="calc-field-row">
@@ -2152,7 +2155,7 @@
                 </div>
                 <div class="calc-field-row">
                   <label>शिकायत का संक्षिप्त विवरण (Description):</label>
-                  <textarea id="kisan-grv-desc" class="calc-input-text" rows="2" placeholder="समस्या का विवरण लिखें..."></textarea>
+                  <textarea id="kisan-grv-desc" class="calc-input-text" rows="2" minlength="10" required placeholder="समस्या का विवरण लिखें..."></textarea>
                 </div>
                 <button type="submit" class="btn-action btn-primary" style="width: 100%; padding: 8px; font-weight: 700; margin-top: 6px;">
                   📨 शिकायत दर्ज करें (Submit Grievance)
@@ -2161,6 +2164,12 @@
 
               <h5 style="margin: 16px 0 8px 0; color: #002147; font-size: 0.85rem;">दर्ज शिकायतों का विवरण (Grievance Ledger):</h5>
               <div id="kisan-grievance-history-list" class="kisan-grv-list-box"></div>
+              <form id="kisan-track-form" class="kisan-track-form">
+                <label>संदर्भ संख्या (Reference)<input name="ref" class="calc-input-text" required></label>
+                <label>मोबाइल (Phone)<input name="phone" type="tel" class="calc-input-text" required></label>
+                <button type="submit" class="btn-action btn-secondary">स्थिति देखें (Track)</button>
+              </form>
+              <p id="kisan-track-result" role="status"></p>
             </div>
           </div>
         </div>
@@ -2410,7 +2419,7 @@
           <div style="width: 42px; height: 42px; border-radius: 6px; background: rgba(255, 255, 255, 0.12); border: 1.5px solid rgba(255, 255, 255, 0.3); display: flex; align-items: center; justify-content: center; font-size: 1.35rem;">⚖️</div>
           <div>
             <h3 class="modal-hdr-title" style="margin: 0; color: #ffffff !important; font-size: 1.15rem; font-weight: 800; letter-spacing: -0.015em; text-shadow: 0 1px 3px rgba(0,0,0,0.45);">NyayaBot: AI Legal Document &amp; Statutory Petition Drafting Studio</h3>
-            <span class="modal-hdr-subtitle" style="font-size: 0.80rem; color: #f1f5f9 !important; font-weight: 500;">ReAct Agent Powered · Automated High Court &amp; CALA Pleadings, Section 15/64 Objections &amp; Citation Verifier</span>
+            <span class="modal-hdr-subtitle" style="font-size: 0.80rem; color: #f1f5f9 !important; font-weight: 500;">Objections, compensation claims, writ petitions and RTI applications, filled from the land records</span>
           </div>
         </div>
         <div style="display: flex; align-items: center; gap: 8px;">
@@ -2443,16 +2452,19 @@
               <div>
                 <label style="display: block; font-size: 0.76rem; font-weight: 800; color: #002147; margin-bottom: 4px; text-transform: uppercase;">1. Select Statutory Document Template:</label>
                 <select id="nyaya-template-select" style="width: 100%; padding: 7px 10px; font-size: 0.80rem; font-weight: 700; border: 1.5px solid #002147; border-radius: 4px; background: #ffffff; color: #002147;">
-                  <option value="SEC15_OBJECTION">Sec 15(1) Objection Petition (RFCTLARR 2013)</option>
-                  <option value="SEC64_ENHANCEMENT">Sec 64 Reference for Compensation Enhancement</option>
+                  <option value="SEC15_OBJECTION">Objection to the acquisition</option>
+                  <option value="SEC64_ENHANCEMENT">Claim for higher compensation</option>
                   <option value="ART226_WRIT_STAY">High Court Article 226 Stay / Injunction</option>
-                  <option value="SEC76_APPORTIONMENT">Sec 76 Title Apportionment Reference</option>
+                  <option value="SEC76_APPORTIONMENT">Dispute over shares in the compensation</option>
                   <option value="SEC6_RTI_APPLICATION">Sec 6(1) RTI Application for SIA &amp; Award Records</option>
                 </select>
               </div>
 
               <div>
-                <label style="display: block; font-size: 0.76rem; font-weight: 800; color: #002147; margin-bottom: 4px; text-transform: uppercase;">2. Quick Parcel Preset (Corridor Database):</label>
+                <label style="display: block; font-size: 0.76rem; font-weight: 800; color: #002147; margin-bottom: 4px; text-transform: uppercase;">2. Project and Parcel:</label>
+                <select id="nyaya-project-select" aria-label="Project" style="width: 100%; padding: 6px 10px; font-size: 0.78rem; border: 1.5px solid #cbd5e1; border-radius: 4px; background: #ffffff; margin-bottom: 6px;">
+                  <option value="">Example parcels (not real)</option>
+                </select>
                 <select id="nyaya-parcel-select" style="width: 100%; padding: 6px 10px; font-size: 0.78rem; border: 1.5px solid #cbd5e1; border-radius: 4px; background: #ffffff;">
                   <option value="p118">P-118: Sy 118/2A (17,250 sq.m - Ramesh Kumar / Suresh Kumar)</option>
                   <option value="p101">P-101: Sy 116/1 (30,050 sq.m - Krishnappa Gowda)</option>
@@ -2503,11 +2515,11 @@
               </div>
 
               <button type="button" id="btn-nyaya-react-generate" style="background: linear-gradient(135deg, #002147 0%, #1e3a8a 100%); color: #ffffff; font-weight: 800; font-size: 0.82rem; padding: 10px 14px; border: 1.5px solid #002147; border-radius: 4px; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px; transition: transform 0.15s ease;">
-                <span>⚡</span><span>Re-Draft with ReAct Agent</span>
+                <span>Update Draft</span>
               </button>
 
-              <!-- Live ReAct Agent Trace Box -->
-              <div id="nyaya-react-trace" style="display: none; background: #f1f5f9; border: 1px dashed #94a3b8; border-radius: 4px; padding: 8px; max-height: 160px; overflow-y: auto;"></div>
+              <!-- Records the draft was filled from -->
+              <div id="nyaya-react-trace" style="display: none; background: #f1f5f9; border: 1px dashed #94a3b8; border-radius: 4px; padding: 8px; max-height: 160px; overflow-y: auto; font-size: 0.74rem; line-height: 1.5;"></div>
             </div>
 
             <!-- Right Column: Interactive Document Canvas -->
@@ -2515,7 +2527,7 @@
               <div style="background: #f1f5f9; border-bottom: 1.5px solid #cbd5e1; padding: 10px 16px; display: flex; align-items: center; justify-content: space-between;">
                 <div style="display: flex; align-items: center; gap: 8px;">
                   <span style="font-size: 0.72rem; font-weight: 800; background: #002147; color: #ffffff; padding: 3px 8px; border-radius: 3px;">LEGAL PLEADING</span>
-                  <span style="font-size: 0.78rem; font-weight: 700; color: #002147;">Authoritative Judicial Docket Preview</span>
+                  <span style="font-size: 0.78rem; font-weight: 700; color: #002147;">Draft Preview</span>
                 </div>
                 <div style="display: flex; align-items: center; gap: 6px;">
                   <button type="button" id="btn-nyaya-copy-draft" style="padding: 5px 12px; font-size: 0.76rem; font-weight: 700; background: #ffffff; color: #002147; border: 1px solid #002147; border-radius: 4px; cursor: pointer;" title="Copy to Clipboard">
@@ -2539,7 +2551,7 @@
         <div id="nyaya-panel-research" class="nyaya-subtab-panel" style="display: none;">
           <div style="background: #eff6ff; border: 1.5px solid #bfdbfe; border-radius: 6px; padding: 12px 16px; margin-bottom: 14px;">
             <div style="font-weight: 800; font-size: 0.88rem; color: #1e3a8a; margin-bottom: 4px;">⚖️ Statutory Citation &amp; Legislative Cross-Reference Engine</div>
-            <div style="font-size: 0.78rem; color: #3b82f6;">All legal citations in NyayaBot drafts are strictly indexed against the Right to Fair Compensation and Transparency in Land Acquisition, Rehabilitation and Resettlement Act, 2013 and the National Highways Act, 1956.</div>
+            <div style="font-size: 0.78rem; color: #3b82f6;">The sections that apply to the chosen project's Act. Check the current text of each section before filing.</div>
           </div>
           <div id="nyaya-citations-list"></div>
         </div>
@@ -2548,7 +2560,7 @@
         <div id="nyaya-panel-audit" class="nyaya-subtab-panel" style="display: none;">
           <div style="background: #f0fdf4; border: 1.5px solid #bbf7d0; border-radius: 6px; padding: 12px 16px; margin-bottom: 14px;">
             <div style="font-weight: 800; font-size: 0.88rem; color: #15803d; margin-bottom: 4px;">🛡️ Pre-Filing Judicial Compliance &amp; Defect Analyzer</div>
-            <div style="font-size: 0.78rem; color: #16a34a;">Automated 6-point verification ensuring zero technical objections, limitation compliance, and mandatory statutory solatium inclusion before filing before the Collector or High Court.</div>
+            <div style="font-size: 0.78rem; color: #16a34a;">Time limits and amounts are checked against the recorded dates. Anything the records cannot answer is marked for a check by hand.</div>
           </div>
           <div id="nyaya-audit-checklist"></div>
         </div>
@@ -2732,30 +2744,31 @@
   <!-- Application Modules -->
   <script src="js/data_store.js?v=0.32.57"></script>
   <script src="js/pci_engine.js?v=0.32.57"></script>
-  <script src="js/map_view.js?v=0.32.57"></script>
-  <script src="js/dashboard_charts.js?v=0.32.57"></script>
+  <script src="js/map_view.js?v=0.38.0"></script>
+  <script src="js/dashboard_charts.js?v=0.38.0"></script>
   <script src="js/test_sandbox.js?v=0.32.57"></script>
-  <script src="js/mis_reports.js?v=0.32.57"></script>
-  <script src="js/document_proof_modal.js?v=0.32.57"></script>
+  <script src="js/mis_reports.js?v=0.37.0"></script>
+  <script src="js/document_proof_modal.js?v=0.36.0"></script>
   <script src="js/explanatory_engine.js?v=0.32.57"></script>
-  <script src="js/dharini_assistant.js?v=0.32.68"></script>
+  <script src="js/dharini_assistant.js?v=0.39.0"></script>
   <script src="data/live_scraped_evidence.js?v=0.32.57"></script>
   <script src="js/project_tracker.js?v=0.32.57"></script>
   <script src="js/nav_mode_controller.js?v=0.32.57"></script>
-  <script src="js/role_dashboard.js?v=0.32.57"></script>
+  <script src="js/role_dashboard.js?v=0.38.0"></script>
   <script src="js/i18n.js?v=0.32.57"></script>
   <script src="js/award_calculator.js?v=0.32.57"></script>
-  <script src="js/kisan_portal.js?v=0.32.57"></script>
-  <script src="js/money_flow.js?v=0.32.57"></script>
+  <script src="js/kisan_portal.js?v=0.37.0"></script>
+  <script src="js/money_flow.js?v=0.38.0"></script>
   <script src="js/evidence_timeline.js?v=0.32.57"></script>
-  <script src="js/whatsapp_bot.js?v=0.32.57"></script>
+  <script src="js/whatsapp_bot.js?v=0.38.0"></script>
   <script src="js/gis_radar_widget.js?v=0.32.57"></script>
-  <script src="js/live_data_connector.js?v=0.32.57"></script>
-  <script src="js/proposal_gateway.js?v=0.32.57"></script>
-  <script src="js/nyayabot_workspace.js?v=0.32.60"></script>
+  <script src="js/live_data_connector.js?v=0.36.0"></script>
+  <script src="js/case_workspace.js?v=0.39.0"></script>
+  <script src="js/proposal_gateway.js?v=0.39.0"></script>
+  <script src="js/nyayabot_workspace.js?v=0.39.0"></script>
   <script src="js/demo_autopilot.js?v=0.32.57"></script>
-  <script src="js/app.js?v=0.32.57"></script>
-  <script src="js/pwa_installer.js?v=0.32.57"></script>
+  <script src="js/app.js?v=0.37.0"></script>
+  <script src="js/pwa_installer.js?v=0.39.0"></script>
 
   <!-- Test Runner Glue -->
   <script>
@@ -2993,7 +3006,7 @@
           </button>
 
         </div>
-        <div class="cc-hub-footer">🔒 SHA-256 Cryptographic Evidence &nbsp;·&nbsp; Helpline: 1800-111-818 (Toll Free)</div>
+        <div class="cc-hub-footer">🔒 SHA-256 Cryptographic Evidence</div>
       </div>
 
       <!-- COMPENSATION STATUS SCREEN -->
@@ -3137,6 +3150,6 @@
     };
     document.addEventListener("keydown", e => { if (e.key === "Escape") window.closeCitizenCorner(); });
   </script>
-  <script src="js/offline_field_sync.js"></script>
+  <script src="js/offline_field_sync.js?v=0.37.0"></script>
 </body>
 </html>

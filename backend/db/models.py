@@ -22,6 +22,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -98,6 +99,9 @@ class Project(Base):
     notified_area_ha: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     acquired_area_ha: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     budget_cr: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    # Local Government Directory codes, once the directory is loaded
+    state_lgd_code: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    district_lgd_code: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     center_lat: Mapped[float] = mapped_column(Float, nullable=False, default=20.5937)
     center_lon: Mapped[float] = mapped_column(Float, nullable=False, default=78.9629)
     alignment_wkt: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -174,6 +178,8 @@ class StatutoryNotification(Base):
     notified_area_ha: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     objection_deadline_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Government order that extended the time limit, when this was published after it
+    extension_order_ref: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     document_id: Mapped[Optional[int]] = mapped_column(ForeignKey("documents.id", ondelete="SET NULL"), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="PUBLISHED")
     is_synthetic: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
@@ -193,15 +199,17 @@ class Parcel(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.project_id", ondelete="CASCADE"), nullable=False, index=True)
     parcel_code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
-    ulpin: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
+    # NULL when the source file carries no ULPIN or chainage; these are never invented.
+    ulpin: Mapped[Optional[str]] = mapped_column(String(32), unique=True, nullable=True, index=True)
     state: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     district: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     taluk: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     village: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    village_lgd_code: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     survey_number: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     sub_division: Mapped[str] = mapped_column(String(32), nullable=False, default="")
-    chainage_start_km: Mapped[float] = mapped_column(Float, nullable=False)
-    chainage_end_km: Mapped[float] = mapped_column(Float, nullable=False)
+    chainage_start_km: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    chainage_end_km: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     carriageway_side: Mapped[str] = mapped_column(String(16), nullable=False, default="FULL")  # LEFT, RIGHT, FULL
     polygon_area_sqm: Mapped[float] = mapped_column(Float, nullable=False)
     ror_area_sqm: Mapped[float] = mapped_column(Float, nullable=False)
@@ -212,7 +220,7 @@ class Parcel(Base):
     is_multi_crop_irrigated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     state_status: Mapped[str] = mapped_column(String(64), nullable=False, default="Candidate", index=True)
     # Candidate, Notified, UnderObjection, Declared, Awarded, PaymentPending, InjunctionImposed,
-    # ConstructionReady, PossessionHandedOver, Quarantined
+    # ConstructionReady, PossessionHandedOver, Quarantined, Excluded (objection allowed)
     clearance_status: Mapped[str] = mapped_column(String(64), nullable=False, default="PENDING")
     has_court_stay: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     stay_case_ref: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
@@ -291,6 +299,13 @@ class RnREntitlement(Base):
 
 class Award(Base):
     __tablename__ = "awards"
+    __table_args__ = (
+        # One current award per parcel; corrected ones are kept as SUPERSEDED.
+        Index(
+            "uq_awards_current_per_parcel", "parcel_id", unique=True,
+            sqlite_where=text("status = 'DECLARED'"), postgresql_where=text("status = 'DECLARED'"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     award_ref: Mapped[str] = mapped_column(String(128), unique=True, nullable=False, index=True)
@@ -305,7 +320,10 @@ class Award(Base):
     sec80_delay_interest_inr: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     total_award_inr: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     declared_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
-    status: Mapped[str] = mapped_column(String(32), nullable=False, default="DECLARED")
+    delay_compensation_inr: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    extension_order_ref: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="DECLARED")  # DECLARED, SUPERSEDED
+    correction_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     document_id: Mapped[Optional[int]] = mapped_column(ForeignKey("documents.id", ondelete="SET NULL"), nullable=True)
 
 
@@ -336,8 +354,24 @@ class PossessionRecord(Base):
     panchnama_ref: Mapped[str] = mapped_column(String(128), nullable=False)
     handed_over_to: Mapped[str] = mapped_column(String(255), nullable=False)
     handed_over_by: Mapped[str] = mapped_column(String(255), nullable=False)
+    notice_served_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     handed_over_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     document_id: Mapped[Optional[int]] = mapped_column(ForeignKey("documents.id", ondelete="SET NULL"), nullable=True)
+
+
+class CourtStay(Base):
+    """A stay order. Without a parcel it covers the whole project and pauses its time limits."""
+
+    __tablename__ = "court_stays"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.project_id", ondelete="CASCADE"), nullable=False, index=True)
+    parcel_id: Mapped[Optional[int]] = mapped_column(ForeignKey("parcels.id", ondelete="CASCADE"), nullable=True, index=True)
+    case_ref: Mapped[str] = mapped_column(String(128), nullable=False)
+    court_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    stayed_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    vacated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    vacation_order_ref: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
 
 
 class ObjectionGrievance(Base):
@@ -353,8 +387,29 @@ class ObjectionGrievance(Base):
     filed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     sla_due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="OPEN")  # OPEN, HEARING, RESOLVED, DISMISSED
+    hearing_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    decision_reasons: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     resolution_order_ref: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     resolved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class CitizenGrievance(Base):
+    __tablename__ = "citizen_grievances"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    grievance_ref: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.project_id", ondelete="CASCADE"), nullable=False, index=True)
+    parcel_id: Mapped[Optional[int]] = mapped_column(ForeignKey("parcels.id", ondelete="SET NULL"), nullable=True)
+    survey_number: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    applicant_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    phone: Mapped[str] = mapped_column(String(10), nullable=False)
+    category: Mapped[str] = mapped_column(String(128), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="OPEN")  # OPEN, IN_PROGRESS, RESOLVED
+    filed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    reply: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    replied_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 # ---------------------------------------------------------------------------
@@ -425,7 +480,7 @@ class FieldSurvey(Base):
     photo_document_id: Mapped[Optional[int]] = mapped_column(ForeignKey("documents.id", ondelete="SET NULL"), nullable=True)
     captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     base_updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    sync_status: Mapped[str] = mapped_column(String(32), nullable=False, default="SYNCED")  # SYNCED, CONFLICT
+    sync_status: Mapped[str] = mapped_column(String(32), nullable=False, default="SYNCED")  # SYNCED, CONFLICT, ACCEPTED, REJECTED
     conflict_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
@@ -458,7 +513,7 @@ class NotificationQueue(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     alert_id: Mapped[Optional[int]] = mapped_column(ForeignKey("alerts.id", ondelete="SET NULL"), nullable=True)
-    channel: Mapped[str] = mapped_column(String(32), nullable=False)  # IN_APP, EMAIL, SMS_DLT
+    channel: Mapped[str] = mapped_column(String(32), nullable=False)  # IN_APP, EMAIL, SMS_DLT, WHATSAPP
     recipient: Mapped[str] = mapped_column(String(255), nullable=False)
     subject: Mapped[str] = mapped_column(String(255), nullable=False)
     body: Mapped[str] = mapped_column(Text, nullable=False)
@@ -468,6 +523,34 @@ class NotificationQueue(Base):
     next_retry_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class InboundMessage(Base):
+    """WhatsApp messages already answered."""
+
+    __tablename__ = "inbound_messages"
+
+    message_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class LgdDistrict(Base):
+    __tablename__ = "lgd_districts"
+
+    district_code: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    district_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    state_code: Mapped[int] = mapped_column(Integer, nullable=False)
+    state_name: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+
+
+class LgdVillage(Base):
+    __tablename__ = "lgd_villages"
+
+    village_code: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    village_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    subdistrict_code: Mapped[int] = mapped_column(Integer, nullable=False)
+    subdistrict_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    district_code: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
 
 
 class IngestionJob(Base):
@@ -505,3 +588,17 @@ class AuditLogEntry(Base):
     previous_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     entry_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class AuditHead(Base):
+    """Single row holding the tip of the audit chain.
+
+    Updating it takes a row lock, which serializes writers, and comparing it with
+    the log exposes deletion of the newest entries.
+    """
+
+    __tablename__ = "audit_head"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    last_sequence_no: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_entry_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")

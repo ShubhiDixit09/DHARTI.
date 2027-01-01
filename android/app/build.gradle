@@ -2,6 +2,9 @@ plugins {
     id 'com.android.application'
 }
 
+// The server the app talks to. For another one: gradle assembleDebug -PserverUrl=https://example.org
+def serverUrl = ((project.findProperty('serverUrl') ?: 'https://dharti-tih2.onrender.com') as String).replaceAll('/+$', '')
+
 android {
     namespace 'gov.in.morth.dharti'
     compileSdk 34
@@ -10,8 +13,15 @@ android {
         applicationId "gov.in.morth.dharti"
         minSdk 24
         targetSdk 34
-        versionCode 19
-        versionName "0.19.0"
+        versionCode 39
+        versionName "0.39.0"
+        buildConfigField 'String', 'SERVER_URL', "\"${serverUrl}\""
+        // Plain http is only for a test server.
+        manifestPlaceholders = [allowHttp: serverUrl.startsWith('http://').toString()]
+    }
+
+    buildFeatures {
+        buildConfig true
     }
 
     buildTypes {
@@ -28,11 +38,9 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 
-    // Bundle web assets from web/ directory into APK's assets/www/
-    sourceSets {
-        main {
-            assets.srcDirs = ['src/main/assets']
-        }
+    lint {
+        // The application id and target version stay as they are until the app is published.
+        disable 'ExpiredTargetSdkVersion', 'OldTargetApi'
     }
 }
 
@@ -41,12 +49,10 @@ dependencies {
 }
 
 // Task: Copy web frontend into assets/www before build
-task copyWebAssets(type: Copy) {
+tasks.register('copyWebAssets', Sync) {
     from("${project.rootDir}/../web") {
         include 'index.html'
         include 'manifest.json'
-        include 'service-worker.js'
-        include 'sw.js'
         include 'assets/**'
         include 'css/**'
         include 'js/**'

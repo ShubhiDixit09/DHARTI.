@@ -1,8 +1,8 @@
 """Act-specific statutory land acquisition workflow state machines.
 
 Prevents gate skipping, enforces role authorization per transition, requires
-reasons for send-back/rejection, computes statutory deadlines, and enforces
-SIA inclusion & Section 38 / 3H payment circuit breakers before award/possession.
+reasons for send-back/rejection, and asks backend/lifecycle.py whether the records
+the law requires for a stage exist before it can be approved.
 """
 
 from __future__ import annotations
@@ -10,13 +10,14 @@ from __future__ import annotations
 import hashlib
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
 from sqlalchemy.orm import Session
 
+from backend import lifecycle
 from backend.audit import append_audit_event
-from backend.db.models import Household, Parcel, Proposal, ProposalStageHistory, User
+from backend.db.models import Proposal, ProposalStageHistory, User
 
 
 @dataclass(frozen=True)
@@ -27,54 +28,55 @@ class StageSpec:
     allowed_roles: Tuple[str, ...]
     deadline_days: Optional[int]
     statutory_ref: str
+    kind: str  # what has to be on record before the stage can be approved (see backend/lifecycle.py)
 
 
 WORKFLOW_DEFINITIONS: Dict[str, List[StageSpec]] = {
     "RFCTLARR_2013": [
-        StageSpec("PROPOSAL_SUBMITTED", "Proposal Submitted", 1, ("REQUIRING_BODY", "ADMIN"), 15, "RFCTLARR Sec 11 Pre-Scrutiny"),
-        StageSpec("SCRUTINY", "Administrative & Eco Scrutiny", 1, ("MINISTRY_DOLR", "DISTRICT_COLLECTOR", "ADMIN"), 30, "DPR / PARIVESH Check"),
-        StageSpec("SIA_CONSULTATION", "SIA Study & Gram Sabha", 2, ("DISTRICT_COLLECTOR", "REHAB_OFFICER", "ADMIN"), 180, "RFCTLARR Sec 4-8"),
-        StageSpec("SEC11_PRELIM", "Sec 11 Preliminary Notification", 2, ("DISTRICT_COLLECTOR", "STATE_REVENUE", "ADMIN"), 60, "RFCTLARR Sec 11(1)"),
-        StageSpec("SEC15_OBJECTIONS", "Sec 15 Objection Hearing (60-day window)", 3, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 60, "RFCTLARR Sec 15(1)-(2)"),
-        StageSpec("SEC19_DECLARATION", "Sec 19 Final Declaration", 4, ("STATE_REVENUE", "DISTRICT_COLLECTOR", "ADMIN"), 365, "RFCTLARR Sec 19(1)"),
-        StageSpec("SEC23_AWARD", "Sec 23 Enquiry & Award", 4, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 365, "RFCTLARR Sec 23 & 26-30"),
-        StageSpec("SEC31_RNR", "Sec 31 R&R Award & Families Mapped", 4, ("REHAB_OFFICER", "DISTRICT_COLLECTOR", "ADMIN"), 90, "RFCTLARR Sec 31 & 2nd Sch"),
-        StageSpec("SEC38_PAYMENT", "Sec 38 Compensation Deposit", 5, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 60, "RFCTLARR Sec 37-38"),
-        StageSpec("POSSESSION", "Physical Possession Handover", 5, ("DISTRICT_COLLECTOR", "CALA", "ADMIN"), 30, "RFCTLARR Sec 38(1)"),
-        StageSpec("CLOSED", "Acquisition Closed & Mutated", 5, ("STATE_REVENUE", "DISTRICT_COLLECTOR", "ADMIN"), None, "Mutation & Audit Closure"),
+        StageSpec("PROPOSAL_SUBMITTED", "Proposal Submitted", 1, ("REQUIRING_BODY", "ADMIN"), 15, "RFCTLARR Sec 11 Pre-Scrutiny", "SUBMISSION"),
+        StageSpec("SCRUTINY", "Administrative & Eco Scrutiny", 1, ("MINISTRY_DOLR", "DISTRICT_COLLECTOR", "ADMIN"), 30, "DPR / PARIVESH Check", "SCRUTINY"),
+        StageSpec("SIA_CONSULTATION", "SIA Study & Gram Sabha", 2, ("DISTRICT_COLLECTOR", "REHAB_OFFICER", "ADMIN"), 180, "RFCTLARR Sec 4-8", "SIA"),
+        StageSpec("SEC11_PRELIM", "Sec 11 Preliminary Notification", 2, ("DISTRICT_COLLECTOR", "STATE_REVENUE", "ADMIN"), 60, "RFCTLARR Sec 11(1)", "PRELIMINARY"),
+        StageSpec("SEC15_OBJECTIONS", "Sec 15 Objection Hearing (60-day window)", 3, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 60, "RFCTLARR Sec 15(1)-(2)", "OBJECTIONS"),
+        StageSpec("SEC19_DECLARATION", "Sec 19 Final Declaration", 4, ("STATE_REVENUE", "DISTRICT_COLLECTOR", "ADMIN"), 365, "RFCTLARR Sec 19(1)", "DECLARATION"),
+        StageSpec("SEC23_AWARD", "Sec 23 Enquiry & Award", 4, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 365, "RFCTLARR Sec 23 & 26-30", "AWARD"),
+        StageSpec("SEC31_RNR", "Sec 31 R&R Award & Families Mapped", 4, ("REHAB_OFFICER", "DISTRICT_COLLECTOR", "ADMIN"), 90, "RFCTLARR Sec 31 & 2nd Sch", "RNR"),
+        StageSpec("SEC38_PAYMENT", "Sec 38 Compensation Deposit", 5, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 90, "RFCTLARR Sec 37-38", "PAYMENT"),
+        StageSpec("POSSESSION", "Physical Possession Handover", 5, ("DISTRICT_COLLECTOR", "CALA", "ADMIN"), 30, "RFCTLARR Sec 38(1)", "POSSESSION"),
+        StageSpec("CLOSED", "Acquisition Closed & Mutated", 5, ("STATE_REVENUE", "DISTRICT_COLLECTOR", "ADMIN"), None, "Mutation & Audit Closure", "CLOSED"),
     ],
     "NH_ACT_1956": [
-        StageSpec("PROPOSAL_SUBMITTED", "Proposal Submitted", 1, ("REQUIRING_BODY", "ADMIN"), 15, "NH Act Pre-Scrutiny"),
-        StageSpec("SCRUTINY", "Ministry & Eco Scrutiny", 1, ("MINISTRY_DOLR", "DISTRICT_COLLECTOR", "ADMIN"), 30, "DPR / PARIVESH Check"),
-        StageSpec("SEC3A_PRELIM", "Sec 3A Notification (Intention)", 2, ("MINISTRY_DOLR", "DISTRICT_COLLECTOR", "ADMIN"), 21, "NH Act Sec 3A"),
-        StageSpec("SEC3C_OBJECTIONS", "Sec 3C Objections (21-day window)", 3, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 21, "NH Act Sec 3C(1)"),
-        StageSpec("SEC3D_DECLARATION", "Sec 3D Declaration (Vesting)", 4, ("MINISTRY_DOLR", "STATE_REVENUE", "ADMIN"), 365, "NH Act Sec 3D"),
-        StageSpec("SEC3G_AWARD", "Sec 3G Award Determination", 4, ("CALA", "ADMIN"), 180, "NH Act Sec 3G (r/w 1st Sch)"),
-        StageSpec("SEC3H_DEPOSIT", "Sec 3H Deposit & Disbursement", 5, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 60, "NH Act Sec 3H(1)-(2)"),
-        StageSpec("POSSESSION", "Sec 3E Possession Handover", 5, ("DISTRICT_COLLECTOR", "CALA", "ADMIN"), 60, "NH Act Sec 3E"),
-        StageSpec("CLOSED", "Corridor Closed & Mutated", 5, ("STATE_REVENUE", "DISTRICT_COLLECTOR", "ADMIN"), None, "Mutation & Audit Closure"),
+        StageSpec("PROPOSAL_SUBMITTED", "Proposal Submitted", 1, ("REQUIRING_BODY", "ADMIN"), 15, "NH Act Pre-Scrutiny", "SUBMISSION"),
+        StageSpec("SCRUTINY", "Ministry & Eco Scrutiny", 1, ("MINISTRY_DOLR", "DISTRICT_COLLECTOR", "ADMIN"), 30, "DPR / PARIVESH Check", "SCRUTINY"),
+        StageSpec("SEC3A_PRELIM", "Sec 3A Notification (Intention)", 2, ("MINISTRY_DOLR", "DISTRICT_COLLECTOR", "ADMIN"), 21, "NH Act Sec 3A", "PRELIMINARY"),
+        StageSpec("SEC3C_OBJECTIONS", "Sec 3C Objections (21-day window)", 3, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 21, "NH Act Sec 3C(1)", "OBJECTIONS"),
+        StageSpec("SEC3D_DECLARATION", "Sec 3D Declaration (Vesting)", 4, ("MINISTRY_DOLR", "STATE_REVENUE", "ADMIN"), 365, "NH Act Sec 3D", "DECLARATION"),
+        StageSpec("SEC3G_AWARD", "Sec 3G Award Determination", 4, ("CALA", "ADMIN"), 180, "NH Act Sec 3G (r/w 1st Sch)", "AWARD"),
+        StageSpec("SEC3H_DEPOSIT", "Sec 3H Deposit & Disbursement", 5, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 60, "NH Act Sec 3H(1)-(2)", "PAYMENT"),
+        StageSpec("POSSESSION", "Sec 3E Possession Handover", 5, ("DISTRICT_COLLECTOR", "CALA", "ADMIN"), 60, "NH Act Sec 3E", "POSSESSION"),
+        StageSpec("CLOSED", "Corridor Closed & Mutated", 5, ("STATE_REVENUE", "DISTRICT_COLLECTOR", "ADMIN"), None, "Mutation & Audit Closure", "CLOSED"),
     ],
     "RAILWAYS_ACT_1989": [
-        StageSpec("PROPOSAL_SUBMITTED", "Proposal Submitted", 1, ("REQUIRING_BODY", "ADMIN"), 15, "Railways Act Chapter IV-A"),
-        StageSpec("SCRUTINY", "Railway Board & Eco Scrutiny", 1, ("MINISTRY_DOLR", "DISTRICT_COLLECTOR", "ADMIN"), 30, "DPR / PARIVESH Check"),
-        StageSpec("SEC20A_PRELIM", "Sec 20A Notification", 2, ("MINISTRY_DOLR", "DISTRICT_COLLECTOR", "ADMIN"), 30, "Railways Act Sec 20A"),
-        StageSpec("SEC20D_OBJECTIONS", "Sec 20D Objections (30-day window)", 3, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 30, "Railways Act Sec 20D"),
-        StageSpec("SEC20E_DECLARATION", "Sec 20E Declaration", 4, ("MINISTRY_DOLR", "STATE_REVENUE", "ADMIN"), 365, "Railways Act Sec 20E"),
-        StageSpec("SEC20F_AWARD", "Sec 20F Award", 4, ("CALA", "ADMIN"), 365, "Railways Act Sec 20F"),
-        StageSpec("SEC20H_DEPOSIT", "Sec 20H Deposit & Payment", 5, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 60, "Railways Act Sec 20H"),
-        StageSpec("POSSESSION", "Sec 20I Possession Handover", 5, ("DISTRICT_COLLECTOR", "CALA", "ADMIN"), 60, "Railways Act Sec 20I"),
-        StageSpec("CLOSED", "Acquisition Closed", 5, ("STATE_REVENUE", "DISTRICT_COLLECTOR", "ADMIN"), None, "Mutation & Audit Closure"),
+        StageSpec("PROPOSAL_SUBMITTED", "Proposal Submitted", 1, ("REQUIRING_BODY", "ADMIN"), 15, "Railways Act Chapter IV-A", "SUBMISSION"),
+        StageSpec("SCRUTINY", "Railway Board & Eco Scrutiny", 1, ("MINISTRY_DOLR", "DISTRICT_COLLECTOR", "ADMIN"), 30, "DPR / PARIVESH Check", "SCRUTINY"),
+        StageSpec("SEC20A_PRELIM", "Sec 20A Notification", 2, ("MINISTRY_DOLR", "DISTRICT_COLLECTOR", "ADMIN"), 30, "Railways Act Sec 20A", "PRELIMINARY"),
+        StageSpec("SEC20D_OBJECTIONS", "Sec 20D Objections (30-day window)", 3, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 30, "Railways Act Sec 20D", "OBJECTIONS"),
+        StageSpec("SEC20E_DECLARATION", "Sec 20E Declaration", 4, ("MINISTRY_DOLR", "STATE_REVENUE", "ADMIN"), 365, "Railways Act Sec 20E", "DECLARATION"),
+        StageSpec("SEC20F_AWARD", "Sec 20F Award", 4, ("CALA", "ADMIN"), 365, "Railways Act Sec 20F", "AWARD"),
+        StageSpec("SEC20H_DEPOSIT", "Sec 20H Deposit & Payment", 5, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 60, "Railways Act Sec 20H", "PAYMENT"),
+        StageSpec("POSSESSION", "Sec 20I Possession Handover", 5, ("DISTRICT_COLLECTOR", "CALA", "ADMIN"), 60, "Railways Act Sec 20I", "POSSESSION"),
+        StageSpec("CLOSED", "Acquisition Closed", 5, ("STATE_REVENUE", "DISTRICT_COLLECTOR", "ADMIN"), None, "Mutation & Audit Closure", "CLOSED"),
     ],
     "STATE_ACT": [
-        StageSpec("PROPOSAL_SUBMITTED", "Proposal Submitted", 1, ("REQUIRING_BODY", "ADMIN"), 15, "State LA Requisition"),
-        StageSpec("SCRUTINY", "Collector Scrutiny", 1, ("DISTRICT_COLLECTOR", "STATE_REVENUE", "ADMIN"), 30, "State Rules"),
-        StageSpec("PRELIM_NOTICE", "Preliminary Notice", 2, ("DISTRICT_COLLECTOR", "STATE_REVENUE", "ADMIN"), 60, "State LA Act"),
-        StageSpec("OBJECTIONS", "Objection Hearing", 3, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 30, "State LA Act"),
-        StageSpec("DECLARATION", "Final Declaration", 4, ("STATE_REVENUE", "ADMIN"), 180, "State LA Act"),
-        StageSpec("AWARD", "Award Declaration", 4, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 180, "State LA Act"),
-        StageSpec("PAYMENT", "Compensation Deposit", 5, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 60, "State Treasury"),
-        StageSpec("POSSESSION", "Possession Handover", 5, ("DISTRICT_COLLECTOR", "CALA", "ADMIN"), 30, "State Rules"),
-        StageSpec("CLOSED", "Closed", 5, ("STATE_REVENUE", "DISTRICT_COLLECTOR", "ADMIN"), None, "Closure"),
+        StageSpec("PROPOSAL_SUBMITTED", "Proposal Submitted", 1, ("REQUIRING_BODY", "ADMIN"), 15, "State LA Requisition", "SUBMISSION"),
+        StageSpec("SCRUTINY", "Collector Scrutiny", 1, ("DISTRICT_COLLECTOR", "STATE_REVENUE", "ADMIN"), 30, "State Rules", "SCRUTINY"),
+        StageSpec("PRELIM_NOTICE", "Preliminary Notice", 2, ("DISTRICT_COLLECTOR", "STATE_REVENUE", "ADMIN"), 60, "State LA Act", "PRELIMINARY"),
+        StageSpec("OBJECTIONS", "Objection Hearing", 3, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 30, "State LA Act", "OBJECTIONS"),
+        StageSpec("DECLARATION", "Final Declaration", 4, ("STATE_REVENUE", "ADMIN"), 180, "State LA Act", "DECLARATION"),
+        StageSpec("AWARD", "Award Declaration", 4, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 180, "State LA Act", "AWARD"),
+        StageSpec("PAYMENT", "Compensation Deposit", 5, ("CALA", "DISTRICT_COLLECTOR", "ADMIN"), 60, "State Treasury", "PAYMENT"),
+        StageSpec("POSSESSION", "Possession Handover", 5, ("DISTRICT_COLLECTOR", "CALA", "ADMIN"), 30, "State Rules", "POSSESSION"),
+        StageSpec("CLOSED", "Closed", 5, ("STATE_REVENUE", "DISTRICT_COLLECTOR", "ADMIN"), None, "Closure", "CLOSED"),
     ],
 }
 
@@ -127,38 +129,6 @@ def compute_docket_sha256(proposal: Proposal, extra: str = "") -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _check_circuit_breakers(db: Session, proposal: Proposal, next_stage: StageSpec) -> Optional[str]:
-    if not proposal.project_id:
-        return None
-    if next_stage.code in ("SEC23_AWARD", "SEC31_RNR"):
-        # RFCTLARR Section 16(1) / No-Family-Invisible check
-        unaccounted = (
-            db.query(Household)
-            .filter(
-                Household.project_id == proposal.project_id,
-                Household.is_vulnerable.is_(True),
-                Household.has_award_mapping.is_(False),
-                Household.has_rnr_mapping.is_(False),
-                Household.is_reviewed_ineligible.is_(False),
-            )
-            .count()
-        )
-        if unaccounted > 0:
-            return f"SIA safeguard block: {unaccounted} vulnerable household(s) remain unmapped to award or R&R."
-    if next_stage.code == "POSSESSION":
-        unpaid = (
-            db.query(Parcel)
-            .filter(
-                Parcel.project_id == proposal.project_id,
-                Parcel.sanctioned_amount_inr > Parcel.disbursed_amount_inr,
-            )
-            .count()
-        )
-        if unpaid > 0:
-            return f"Statutory deposit embargo (Sec 38 / 3H): {unpaid} parcel(s) still have unpaid sanctioned compensation."
-    return None
-
-
 def transition_proposal(
     db: Session,
     proposal: Proposal,
@@ -207,15 +177,15 @@ def transition_proposal(
         if cur_idx >= len(stages) - 1:
             raise ValueError("Proposal is already at the final stage.")
         next_spec = stages[cur_idx + 1]
-        blocker = _check_circuit_breakers(db, proposal, next_spec)
-        if blocker:
-            raise ValueError(blocker)
+        blockers = lifecycle.stage_blockers(db, proposal, cur_spec, next_spec)
+        if blockers:
+            raise ValueError(" ".join(blockers))
+        if cur_spec.kind == "SCRUTINY":
+            lifecycle.ensure_project(db, proposal)
         proposal.current_stage = next_spec.code
         proposal.current_gate = next_spec.gate_number
         proposal.status = "CLOSED" if next_spec.code == "CLOSED" else "IN_PROGRESS"
-        proposal.stage_deadline_at = (
-            now + timedelta(days=next_spec.deadline_days) if next_spec.deadline_days else None
-        )
+        proposal.stage_deadline_at = lifecycle.stage_deadline(db, proposal, next_spec, now)
     elif action_up == "SEND_BACK":
         if cur_idx == 0:
             raise ValueError("Cannot send back from the initial submission stage.")
@@ -223,12 +193,11 @@ def transition_proposal(
         proposal.current_stage = prev_spec.code
         proposal.current_gate = prev_spec.gate_number
         proposal.status = "SENT_BACK"
-        proposal.stage_deadline_at = (
-            now + timedelta(days=prev_spec.deadline_days) if prev_spec.deadline_days else None
-        )
+        proposal.stage_deadline_at = lifecycle.stage_deadline(db, proposal, prev_spec, now)
     else:  # REJECT
         proposal.status = "REJECTED"
         proposal.stage_deadline_at = None
+    lifecycle.sync_project_status(db, proposal)
 
     proposal.updated_at = now
     proposal.docket_sha256 = compute_docket_sha256(proposal, extra=f"{action_up}|{remarks}|{now.isoformat()}")

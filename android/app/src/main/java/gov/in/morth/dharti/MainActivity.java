@@ -2,17 +2,17 @@ package gov.in.morth.dharti;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
-import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.View;
+import android.webkit.ConsoleMessage;
 import android.webkit.GeolocationPermissions;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
-import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -20,311 +20,193 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.ProgressBar;
 
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 
 /**
- * DHARTI - National Land Acquisition Control Plane
- * High-Performance Native Android Application
- * 
- * Powered by hardware-accelerated WebView rendering embedded assets
- * intercepted via virtual origin (https://dharti.gov.in/index.html)
- * with 100% offline capability, zero CORS restrictions, and zero external dependencies.
+ * DHARTI Android app: a WebView on the DHARTI server.
+ *
+ * The page is opened at the server's own address. Screens, scripts and pictures come from the copy
+ * inside the app, so the app opens without signal. Everything under /api/ goes to the server. Because
+ * both share one address, sign-in works as it does in a browser.
  */
 public class MainActivity extends Activity {
 
     private static final String TAG = "DHARTI";
-    private static final String APP_URL = "https://dharti.gov.in/index.html";
-    private static final int PERMISSION_REQUEST_CODE = 1001;
-    private static final int FILE_CHOOSER_RESULT_CODE = 1002;
+    private static final Uri SERVER = Uri.parse(BuildConfig.SERVER_URL);
+    private static final String LOCATION = android.Manifest.permission.ACCESS_FINE_LOCATION;
+    private static final int LOCATION_REQUEST = 1001;
+    private static final int FILE_REQUEST = 1002;
+
+    private static final Map<String, String> MIME_TYPES = new HashMap<>();
+    static {
+        MIME_TYPES.put("html", "text/html");
+        MIME_TYPES.put("css", "text/css");
+        MIME_TYPES.put("js", "application/javascript");
+        MIME_TYPES.put("json", "application/json");
+        MIME_TYPES.put("png", "image/png");
+        MIME_TYPES.put("jpg", "image/jpeg");
+        MIME_TYPES.put("jpeg", "image/jpeg");
+        MIME_TYPES.put("svg", "image/svg+xml");
+        MIME_TYPES.put("ico", "image/x-icon");
+        MIME_TYPES.put("woff2", "font/woff2");
+        MIME_TYPES.put("woff", "font/woff");
+        MIME_TYPES.put("ttf", "font/ttf");
+        MIME_TYPES.put("pdf", "application/pdf");
+    }
 
     private WebView webView;
     private ProgressBar progressBar;
-    private ValueCallback<Uri[]> fileUploadCallback;
+    private ValueCallback<Uri[]> chosenFiles;
+    private GeolocationPermissions.Callback locationAnswer;
+    private String locationOrigin;
 
-    @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
-
         webView = findViewById(R.id.webview);
         progressBar = findViewById(R.id.progressBar);
-
-        requestAppPermissions();
         configureWebView();
-
-        // Load self-contained local web app via secure virtual origin
-        webView.loadUrl(APP_URL);
+        webView.loadUrl(BuildConfig.SERVER_URL + "/index.html");
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     private void configureWebView() {
+        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
-        settings.setDatabaseEnabled(true);
-        settings.setGeolocationEnabled(true);
-        settings.setAllowFileAccess(true);
-        settings.setAllowContentAccess(true);
-        settings.setAllowFileAccessFromFileURLs(true);
-        settings.setAllowUniversalAccessFromFileURLs(true);
-        settings.setLoadWithOverviewMode(false);
+        settings.setAllowFileAccess(false);
         settings.setUseWideViewPort(true);
         settings.setSupportZoom(false);
-        settings.setBuiltInZoomControls(false);
-        settings.setDisplayZoomControls(false);
-        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
         settings.setTextZoom(100);
-        settings.setUserAgentString(settings.getUserAgentString() + " DHARTI_NATIVE_APP/1.0");
-
-        // Native App OverScroll & Hardware Acceleration
+        settings.setUserAgentString(settings.getUserAgentString() + " DHARTI_NATIVE_APP/" + BuildConfig.VERSION_NAME);
         webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
         webView.setHorizontalScrollBarEnabled(false);
-        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
 
-        // WebChromeClient: Progress, Geolocation & File Picker
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
-            public void onProgressChanged(WebView view, int newProgress) {
-                if (newProgress < 100) {
-                    progressBar.setVisibility(View.VISIBLE);
-                    progressBar.setProgress(newProgress);
-                } else {
-                    progressBar.setVisibility(View.GONE);
+            public void onProgressChanged(WebView view, int progress) {
+                progressBar.setVisibility(progress < 100 ? View.VISIBLE : View.GONE);
+                progressBar.setProgress(progress);
+            }
+
+            @Override
+            public boolean onConsoleMessage(ConsoleMessage message) {
+                if (message.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                    Log.e(TAG, message.message() + " (" + message.sourceId() + ":" + message.lineNumber() + ")");
                 }
+                return true;
             }
 
             @Override
             public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
-                callback.invoke(origin, true, false);
+                if (!isServer(Uri.parse(origin))) {
+                    callback.invoke(origin, false, false);
+                } else if (checkSelfPermission(LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                    callback.invoke(origin, true, false);
+                } else {
+                    // Asked when a survey needs it. The page waits for the person's answer.
+                    locationOrigin = origin;
+                    locationAnswer = callback;
+                    requestPermissions(
+                        new String[]{LOCATION, android.Manifest.permission.ACCESS_COARSE_LOCATION}, LOCATION_REQUEST);
+                }
             }
 
             @Override
-            public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> filePathCallback, FileChooserParams fileChooserParams) {
-                if (fileUploadCallback != null) {
-                    fileUploadCallback.onReceiveValue(null);
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                if (chosenFiles != null) {
+                    chosenFiles.onReceiveValue(null);
                 }
-                fileUploadCallback = filePathCallback;
-
-                Intent intent = fileChooserParams.createIntent();
+                chosenFiles = callback;
                 try {
-                    startActivityForResult(intent, FILE_CHOOSER_RESULT_CODE);
-                } catch (Exception e) {
-                    fileUploadCallback = null;
+                    startActivityForResult(params.createIntent(), FILE_REQUEST);
+                    return true;
+                } catch (ActivityNotFoundException e) {
+                    chosenFiles = null;
                     return false;
                 }
-                return true;
             }
         });
 
-        // WebViewClient: Request interception & navigation
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                return handleRequest(request.getUrl());
-            }
-
-            @SuppressWarnings("deprecation")
-            @Override
-            public WebResourceResponse shouldInterceptRequest(WebView view, String url) {
-                if (url != null) {
-                    return handleRequest(Uri.parse(url));
-                }
-                return super.shouldInterceptRequest(view, url);
+                return "GET".equals(request.getMethod()) ? bundledFile(request.getUrl()) : null;
             }
 
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return handleNavigation(request.getUrl());
-            }
-
-            @SuppressWarnings("deprecation")
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                if (url != null) {
-                    return handleNavigation(Uri.parse(url));
+                if (isServer(request.getUrl())) {
+                    return false;
                 }
-                return false;
-            }
-
-            @Override
-            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-                if (request != null && request.isForMainFrame()) {
-                    Log.e(TAG, "Main frame error: " + error.getDescription());
+                if (request.isForMainFrame()) {
+                    openOutside(request.getUrl());
                 }
-            }
-
-            @Override
-            public void onPageFinished(WebView view, String url) {
-                super.onPageFinished(view, url);
-                view.evaluateJavascript(
-                    "document.documentElement.style.overflowX = 'hidden';" +
-                    "document.body.style.overflowX = 'hidden';" +
-                    "document.body.style.maxWidth = '100%';" +
-                    "document.body.style.width = '100%';", null);
+                return true;
             }
         });
     }
 
-    private WebResourceResponse handleRequest(Uri uri) {
-        if (uri == null) return null;
-        String scheme = uri.getScheme();
-        String host = uri.getHost();
-
-        // 1. Virtual origins: dharti.gov.in, localhost, appassets.androidplatform.net
-        if ("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme)) {
-            if ("dharti.gov.in".equalsIgnoreCase(host) || 
-                "localhost".equalsIgnoreCase(host) || 
-                "dharti.internal".equalsIgnoreCase(host) ||
-                "appassets.androidplatform.net".equalsIgnoreCase(host)) {
-                String path = uri.getPath();
-                if (path == null || path.isEmpty() || "/".equals(path)) {
-                    path = "/index.html";
-                }
-                return serveAsset(path);
-            }
-        }
-
-        // 2. Direct file:///android_asset/ access
-        if ("file".equalsIgnoreCase(scheme)) {
-            String path = uri.getPath();
-            if (path != null && path.contains("/android_asset/")) {
-                int idx = path.indexOf("/android_asset/");
-                String sub = path.substring(idx + "/android_asset/".length());
-                return serveDirectAsset(sub);
-            }
-        }
-
-        return null;
+    private static boolean isServer(Uri uri) {
+        return SERVER.getScheme().equalsIgnoreCase(uri.getScheme())
+            && SERVER.getHost().equalsIgnoreCase(uri.getHost())
+            && SERVER.getPort() == uri.getPort();
     }
 
-    private boolean handleNavigation(Uri uri) {
-        if (uri == null) return false;
-        String host = uri.getHost();
-
-        // Allow internal navigation on local domain
-        if (host != null && (host.equalsIgnoreCase("dharti.gov.in") ||
-                             host.equalsIgnoreCase("localhost") ||
-                             host.equalsIgnoreCase("dharti.internal") ||
-                             host.equalsIgnoreCase("appassets.androidplatform.net"))) {
-            return false;
+    /** The app's own copy of a screen file, or null to fetch it from the server. */
+    private WebResourceResponse bundledFile(Uri uri) {
+        String path = uri.getPath();
+        if (!isServer(uri) || path == null || path.startsWith("/api/")) {
+            return null;
         }
-
-        // External URLs: open in external browser
-        String scheme = uri.getScheme();
-        if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
-            try {
-                Intent intent = new Intent(Intent.ACTION_VIEW, uri);
-                startActivity(intent);
-                return true;
-            } catch (Exception e) {
-                Log.w(TAG, "Cannot launch external browser for " + uri, e);
-            }
+        String name = path.equals("/") ? "index.html" : path.substring(1);
+        String type = MIME_TYPES.get(name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT));
+        if (type == null) {
+            return null;
         }
-        return false;
-    }
-
-    private WebResourceResponse serveAsset(String relativePath) {
-        if (relativePath.startsWith("/")) {
-            relativePath = relativePath.substring(1);
-        }
-        return serveDirectAsset("www/" + relativePath);
-    }
-
-    private WebResourceResponse serveDirectAsset(String assetPath) {
         try {
-            InputStream is = getAssets().open(assetPath);
-            String mime = getMimeType(assetPath);
-            WebResourceResponse response = new WebResourceResponse(mime, "UTF-8", is);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                Map<String, String> headers = new HashMap<>();
-                headers.put("Access-Control-Allow-Origin", "*");
-                headers.put("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-                headers.put("Access-Control-Allow-Headers", "*");
-                headers.put("Cache-Control", "no-cache, no-store, must-revalidate");
-                response.setResponseHeaders(headers);
-            }
+            WebResourceResponse response = new WebResourceResponse(type, "UTF-8", getAssets().open("www/" + name));
+            response.setResponseHeaders(Collections.singletonMap("Cache-Control", "no-cache"));
             return response;
         } catch (IOException e) {
-            Log.e(TAG, "Asset not found: " + assetPath);
-            if (assetPath.endsWith("index.html")) {
-                String errorHtml = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head>"
-                    + "<body style='font-family:sans-serif;padding:30px;background:#0d1117;color:#f0f6fc;text-align:center;'>"
-                    + "<h2 style='color:#f85149;'>DHARTI Asset Loading Error</h2>"
-                    + "<p>Could not open asset: <code>" + assetPath + "</code></p>"
-                    + "<p style='color:#8b949e;'>" + e.getMessage() + "</p>"
-                    + "</body></html>";
-                return new WebResourceResponse("text/html", "UTF-8", new ByteArrayInputStream(errorHtml.getBytes(StandardCharsets.UTF_8)));
-            }
             return null;
         }
     }
 
-    private String getMimeType(String path) {
-        String lower = path.toLowerCase();
-        if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
-        if (lower.endsWith(".css")) return "text/css";
-        if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "application/javascript";
-        if (lower.endsWith(".json")) return "application/json";
-        if (lower.endsWith(".png")) return "image/png";
-        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
-        if (lower.endsWith(".svg")) return "image/svg+xml";
-        if (lower.endsWith(".ico")) return "image/x-icon";
-        if (lower.endsWith(".woff2")) return "font/woff2";
-        if (lower.endsWith(".woff")) return "font/woff";
-        if (lower.endsWith(".ttf")) return "font/ttf";
-        if (lower.endsWith(".pdf")) return "application/pdf";
-        return "application/octet-stream";
+    private void openOutside(Uri uri) {
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+        if (!scheme.equals("https") && !scheme.equals("http") && !scheme.equals("tel") && !scheme.equals("mailto")) {
+            return;
+        }
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, uri));
+        } catch (ActivityNotFoundException e) {
+            Log.w(TAG, "No app can open this link.");
+        }
     }
 
-    private void requestAppPermissions() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            String[] permissions = {
-                "android.permission.ACCESS_FINE_LOCATION",
-                "android.permission.ACCESS_COARSE_LOCATION",
-                "android.permission.CAMERA"
-            };
-
-            boolean needRequest = false;
-            for (String perm : permissions) {
-                if (checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED) {
-                    needRequest = true;
-                    break;
-                }
-            }
-
-            if (needRequest) {
-                requestPermissions(permissions, PERMISSION_REQUEST_CODE);
-            }
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == LOCATION_REQUEST && locationAnswer != null) {
+            boolean granted = checkSelfPermission(LOCATION) == PackageManager.PERMISSION_GRANTED;
+            locationAnswer.invoke(locationOrigin, granted, false);
+            locationAnswer = null;
         }
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        if (requestCode == FILE_CHOOSER_RESULT_CODE) {
-            if (fileUploadCallback != null) {
-                Uri[] results = null;
-                if (resultCode == RESULT_OK && data != null) {
-                    if (data.getData() != null) {
-                        results = new Uri[]{data.getData()};
-                    } else if (data.getClipData() != null) {
-                        int count = data.getClipData().getItemCount();
-                        results = new Uri[count];
-                        for (int i = 0; i < count; i++) {
-                            results[i] = data.getClipData().getItemAt(i).getUri();
-                        }
-                    }
-                }
-                fileUploadCallback.onReceiveValue(results);
-                fileUploadCallback = null;
-            }
-        } else {
-            super.onActivityResult(requestCode, resultCode, data);
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == FILE_REQUEST && chosenFiles != null) {
+            chosenFiles.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data));
+            chosenFiles = null;
         }
     }
 
@@ -335,5 +217,11 @@ public class MainActivity extends Activity {
         } else {
             super.onBackPressed();
         }
+    }
+
+    @Override
+    protected void onDestroy() {
+        webView.destroy();
+        super.onDestroy();
     }
 }

@@ -627,11 +627,38 @@ class RoleDashboardManager {
     }
   }
 
+  /** The signed-in officer, the real state of the case, and the steps it needs. */
+  liveRole(role) {
+    const user = (window.proposalGateway && window.proposalGateway.currentUser) || {};
+    const live = window.dataStore.live;
+    const view = live.forecast;
+    const area = [user.jurisdiction_district, user.jurisdiction_state].filter(Boolean).join(", ") || "All India";
+    const todo = [...new Set([...(live.blockedBy || []), ...(view && view.risk !== "LOW" ? view.reasons : [])])];
+    return {
+      ...role,
+      mandate: escapeHtml(live.stageLabel || "No open proposal"),
+      officer: escapeHtml(user.full_name || "Not signed in"),
+      designation: escapeHtml((user.role || "").replace(/_/g, " ")),
+      jurisdiction: escapeHtml(area),
+      alert: {
+        type: view && view.risk === "HIGH" ? "danger" : (todo.length ? "warning" : "success"),
+        title: view ? `Delay risk: ${view.risk.toLowerCase()}` : "Status",
+        message: escapeHtml(todo.join(" ") || "Nothing is holding up the next stage.")
+      },
+      quickActions: [
+        { id: "live-case", label: "Open Case Record", desc: "Import files and record legal steps" },
+        { id: "live-report", label: "Open Report", desc: "Figures from the database, with PDF and CSV" },
+        { id: "live-refresh", label: "Refresh Figures", desc: "Read the latest records" }
+      ]
+    };
+  }
+
   renderRoleBanner() {
     const bannerContainer = document.getElementById("role-command-banner-container");
     if (!bannerContainer) return;
 
-    const role = this.roleConfig;
+    const live = Boolean(window.dataStore && window.dataStore.isLive);
+    const role = live ? this.liveRole(this.roleConfig) : this.roleConfig;
     const allRoles = Object.values(ROLES_CONFIG);
 
     bannerContainer.innerHTML = `
@@ -669,7 +696,7 @@ class RoleDashboardManager {
               </span>
               <div class="role-shortcut-body">
                 <span class="role-shortcut-title">Money Flow Animation</span>
-                <span class="role-shortcut-hint">PFMS ₹800 Cr Pipeline</span>
+                <span class="role-shortcut-hint">${live ? "Budget to payment" : "PFMS ₹800 Cr Pipeline"}</span>
               </div>
               <span class="role-shortcut-badge" aria-hidden="true">&darr;</span>
             </button>
@@ -713,7 +740,7 @@ class RoleDashboardManager {
 
         <!-- Role Advisory Alert -->
         <div class="role-advisory-bar alert-${role.alert.type}">
-          <span class="advisory-badge-label">OFFICIAL ADVISORY</span>
+          <span class="advisory-badge-label">${live ? "CASE STATUS" : "EXAMPLE"}</span>
           <div class="advisory-content">
             <strong>${role.alert.title}:</strong> ${role.alert.message}
           </div>
@@ -734,8 +761,56 @@ class RoleDashboardManager {
     `;
   }
 
+  /** Labels for the KPI cards when app.js has filled them from the server. */
+  applyLiveLabels() {
+    document.body.classList.add("live-case");
+    this.renderRoleBanner();
+    const labels = {
+      "kpi-corridor-km": ["Corridor Length", "From the approved proposal"],
+      "kpi-pci-val": ["Possession Continuity", "Longest unbroken run ready"],
+      "kpi-area-notified": ["Area Recorded", "Measured from parcels"],
+      "kpi-parcels-ready": ["Parcels in Possession", "Of all parcels"],
+      "kpi-disbursed-inr": ["Compensation Paid", "Settled payments"],
+      "kpi-stays-count": ["Court Stays", "Parcels under a stay"],
+      "kpi-households-count": ["Affected Families", "Recorded"]
+    };
+    Object.entries(labels).forEach(([id, [header, sub]]) => {
+      const el = document.getElementById(id);
+      const card = el ? el.closest(".kpi-card") : null;
+      if (!card) return;
+      const headerEl = card.querySelector(".kpi-header");
+      const subEl = card.querySelector(".kpi-sub");
+      if (headerEl) headerEl.textContent = header;
+      if (subEl) subEl.textContent = sub;
+    });
+    const families = (window.dataStore && window.dataStore.households) || [];
+    const rnrEl = document.getElementById("kpi-rnr-status");
+    if (rnrEl) rnrEl.textContent = `${families.filter(h => h.rnr).length} / ${families.length}`;
+    const rnrCard = rnrEl ? rnrEl.closest(".kpi-card") : null;
+    if (rnrCard && rnrCard.querySelector(".kpi-header")) rnrCard.querySelector(".kpi-header").textContent = "Families with R&R";
+    if (rnrCard && rnrCard.querySelector(".kpi-sub")) rnrCard.querySelector(".kpi-sub").textContent = "Entitlement sanctioned";
+    const thead = document.querySelector("#panel-cockpit .custom-table thead tr");
+    if (thead) {
+      thead.innerHTML = ["Parcel", "ULPIN", "Survey", "Chainage", "Paid", "State", "Court Stay"].map(h => `<th>${h}</th>`).join("");
+    }
+    const dossier = document.getElementById("role-inspector-dossier-container");
+    if (dossier) dossier.innerHTML = "";
+  }
+
   applyRoleToDashboard() {
     const role = this.roleConfig;
+    if (window.dataStore && window.dataStore.isLive) {
+      this.applyLiveLabels();
+      if (window.app && window.app.mapView && typeof window.app.mapView.setRole === "function") {
+        window.app.mapView.setRole(this.currentRole);
+      }
+      return;
+    }
+    if (document.body && document.body.classList.contains("live-case")) {
+      document.body.classList.remove("live-case");
+      this.renderRoleBanner();
+      if (window.moneyFlowEngine) window.moneyFlowEngine.setLive(null);
+    }
 
     // 1. Update 8 KPI Cards
     role.kpis.forEach(kpi => {
@@ -822,6 +897,10 @@ class RoleDashboardManager {
   }
 
   handleAction(actionId) {
+    const workspace = window.caseWorkspace;
+    if (actionId === "live-case") return workspace.open(workspace.projectId);
+    if (actionId === "live-report") return window.app.switchTab("mis");
+    if (actionId === "live-refresh") return workspace.refresh().then(() => workspace.showOnDashboard());
     const role = this.roleConfig;
     const action = role.quickActions.find(a => a.id === actionId);
     const actionName = action ? action.label : actionId;
@@ -872,7 +951,7 @@ class RoleDashboardManager {
     }
 
     if (window.app) {
-      window.app.showNotification(alertMsg, "success");
+      window.app.showNotification(`Example only: ${alertMsg}`, "info");
     }
   }
 }

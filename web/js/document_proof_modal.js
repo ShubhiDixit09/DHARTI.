@@ -243,7 +243,7 @@ class DocumentProofModal {
         <div class="proof-vault-footer">
           <div class="vault-hash-row">
             <span class="vault-label">SHA-256 Digest:</span>
-            <code class="vault-code-hash">${proofData.rfc6234_sha256 || proofData.sha256 || "09430dc2e501e9bf12408190a16c0529c699856376887767d5cceb9971347ca7"}</code>
+            <code class="vault-code-hash">${proofData.rfc6234_sha256 || proofData.sha256 || "Not computed"}</code>
           </div>
           <div class="vault-links-row">
             <span class="vault-status-text">🔒 Immutable Evidence Vault Pointer: <code>dharti/raw/...</code></span>

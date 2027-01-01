@@ -245,6 +245,7 @@ class CaseWorkspace {
     document.getElementById("cw-body").innerHTML = `
       <p><b>${escapeHtml(d.project_id)}</b> | ${c ? `Stage: <b>${escapeHtml(c.stage_label)}</b> | Due: <b>${escapeHtml(c.due_on || "No date set")}</b>` : "No proposal"}</p>
       ${c && c.blocked_by.length ? `<div class="cw-blocked"><b>Needed before the next stage</b><ul>${c.blocked_by.map(b => `<li>${escapeHtml(b)}</li>`).join("")}</ul></div>` : ""}
+      ${this.forecastHtml(d.forecast)}
       <div class="cw-tools">
         <form data-cw-form="import">
           <label>Import a file
@@ -268,6 +269,23 @@ class CaseWorkspace {
       ${table("Grievances", ["Reference", "Survey", "From", "Phone", "About", "Details", "Reply due", "Status"], this.grievances.map(g => [g.grievance_ref, g.survey_number, g.applicant_name, g.phone, g.category, g.description, g.reply_due_on, g.status]))}
       ${table("Field surveys", ["Parcel", "Seen", "Area (sqm)", "Surveyor", "Date", "Status"], this.surveys.map(s => [this.parcelName(s.parcel_id), s.possession_observed, s.measured_area_sqm, s.surveyor_name, s.captured_at.slice(0, 10), s.sync_status]))}
       ${table("Possession", ["Parcel", "Panchnama", "Date"], d.possession.map(r => [r.parcel_code, r.panchnama_ref, r.handed_over_on]))}`;
+  }
+
+  forecastHtml(view) {
+    if (!view || !view.basis) return "";
+    const pay = view.payments;
+    const dates = [
+      view.stage_done_by && `This stage ends around <b>${escapeHtml(view.stage_done_by)}</b>`,
+      view.legal_limit && `legal limit <b>${escapeHtml(view.legal_limit)}</b>`,
+      view.closes_by && `case closes around <b>${escapeHtml(view.closes_by)}</b>`,
+      pay && pay.all_paid_by && `all compensation paid around <b>${escapeHtml(pay.all_paid_by)}</b>`
+    ].filter(Boolean).join(", ");
+    return `
+      <div class="cw-forecast">
+        <p><span class="risk-tag risk-${escapeHtml(view.risk)}">${escapeHtml(view.risk)}</span> <b>Delay risk.</b> ${view.reasons.map(escapeHtml).join(" ")}</p>
+        ${dates ? `<p>${dates}.</p>` : ""}
+        <p class="text-xs text-muted">${escapeHtml(view.basis)}</p>
+      </div>`;
   }
 
   choices(type) {
@@ -394,6 +412,20 @@ class CaseWorkspace {
       boundary_wkt: p.geometry_wkt || null
     }));
     window.dataStore.isLive = true;
+    window.dataStore.live = {
+      stageLabel: this.data.case && this.data.case.stage_label,
+      blockedBy: this.data.case ? this.data.case.blocked_by : [],
+      forecast: this.data.forecast
+    };
+    const sum = (list, pick) => list.reduce((total, p) => total + Number(pick(p) || 0), 0);
+    const unpaid = p => Math.max(p.sanctioned_amount_inr - p.disbursed_amount_inr, 0);
+    window.moneyFlowEngine.setLive({
+      budget: Number(this.data.budget_cr || 0) * 1e7,
+      sanctioned: sum(this.parcels, p => p.sanctioned_amount_inr),
+      paid: sum(this.parcels, p => p.disbursed_amount_inr),
+      held: sum(this.parcels.filter(p => p.has_court_stay), unpaid),
+      pending: sum(this.parcels.filter(p => !p.has_court_stay), unpaid)
+    });
     window.dataStore.households = this.households.map(h => ({
       household_id: h.household_code, head: h.head_name, category: h.category, count: h.family_member_count,
       vulnerable: h.is_vulnerable, award: h.has_award_mapping, rnr: h.has_rnr_mapping, parcel: ""

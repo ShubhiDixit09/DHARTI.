@@ -476,8 +476,28 @@ class DashboardChartsManager {
     }
   }
 
+  /** Open cases most likely to be late, in place of the example timeline. */
+  async showRisks() {
+    const card = document.getElementById("card-chart-velocity");
+    if (!card) return;
+    card.querySelector(".chart-card-title").textContent = "Delay Risk";
+    card.querySelector(".chart-card-sub").textContent = "Open cases in your area, most at risk first";
+    const { forecasts } = await window.caseWorkspace.request("/api/forecasts").catch(() => ({ forecasts: [] }));
+    let list = card.querySelector(".risk-list");
+    if (!list) {
+      const wrap = card.querySelector(".chart-canvas-wrapper");
+      wrap.querySelector("canvas").style.display = "none";
+      wrap.insertAdjacentHTML("beforeend", `<ul class="risk-list"></ul>`);
+      list = wrap.querySelector(".risk-list");
+    }
+    list.innerHTML = forecasts.slice(0, 8).map(f => `
+      <li><span class="risk-tag risk-${escapeHtml(f.risk)}">${escapeHtml(f.risk)}</span><b>${escapeHtml(f.project_name)}</b>, ${escapeHtml(f.stage_label)}<br>${f.reasons.map(escapeHtml).join(" ")}</li>`).join("")
+      || "<li>No open cases to show. Sign in to see the cases of your area.</li>";
+  }
+
   /** Compares the projects in the database. The example corridors are not shown with a real case. */
   async updateFromServer() {
+    this.showRisks();
     if (!this.nationalChart) return;
     const res = await fetch(`${(window.DHARTI_API_URL || "").replace(/\/$/, "")}/api/dashboard/summary`, { credentials: "include" }).catch(() => null);
     const projects = res && res.ok ? (await res.json()).projects.slice(0, 8) : [];

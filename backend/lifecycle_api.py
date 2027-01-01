@@ -30,6 +30,7 @@ from backend.db.models import (
     User,
 )
 from backend.db.session import get_db
+from backend.forecast import RISK_ORDER, forecast, stage_durations
 from backend.lifecycle import (
     ACT_RULES,
     IST,
@@ -43,7 +44,7 @@ from backend.lifecycle import (
     settled_status,
     stage_blockers,
 )
-from backend.security import PERSONAL_DATA_ROLES, client_ip, enforce_jurisdiction, get_current_user, require_roles
+from backend.security import PERSONAL_DATA_ROLES, client_ip, enforce_jurisdiction, get_current_user, jurisdiction_clause, require_roles
 from backend.workflow import StageSpec, find_stage_index, get_stages
 from scripts.cxx_engine import cxx_bridge
 
@@ -823,6 +824,8 @@ def project_lifecycle(
         "state": project.state,
         "district": project.district,
         "alignment_length_km": project.alignment_length_km,
+        "budget_cr": project.budget_cr,
+        "forecast": forecast(db, proposal, stage_durations(db)) if proposal else None,
         "status": project.status,
         "case": case,
         "notifications": [_notification_json(n) for n in rows(StatutoryNotification, StatutoryNotification.published_at)],
@@ -834,3 +837,23 @@ def project_lifecycle(
             for r, code in possession
         ],
     }
+
+
+@router.get("/forecasts")
+def list_forecasts(
+    user: User = Depends(require_roles(PERSONAL_DATA_ROLES + ("REQUIRING_BODY",))),
+    db: Session = Depends(get_db),
+):
+    """Open cases of the officer's area, those most likely to be late first."""
+    durations = stage_durations(db)
+    cases = (
+        db.query(Proposal)
+        .filter(
+            Proposal.status.in_(("IN_PROGRESS", "SENT_BACK")),
+            jurisdiction_clause(user, state=Proposal.state, district=Proposal.district, project_id=Proposal.project_id),
+        )
+        .order_by(Proposal.id.desc())
+        .limit(200)
+    )
+    views = [forecast(db, p, durations) for p in cases]
+    return {"forecasts": sorted(views, key=lambda v: (RISK_ORDER[v["risk"]], v["legal_limit"] or "9999"))}

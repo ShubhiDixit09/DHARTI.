@@ -242,9 +242,8 @@ class WhatsAppKisanBot {
           <div class="whatsapp-user-info">
             <div class="whatsapp-name">
               <span>DHARTI किसान साथी</span>
-              <span class="whatsapp-verified-badge" title="Official Government Verified">✓</span>
             </div>
-            <div class="whatsapp-status-text">ऑनलाइन • MoRTH / NHAI अधिकृत बॉट</div>
+            <div class="whatsapp-status-text">किसान सहायता (Kisan help)</div>
           </div>
           <div class="whatsapp-header-actions">
             <span class="wa-action-icon" id="wa-header-call-btn" onclick="window.whatsappKisanBot.toggleVoiceCall()" title="किसान सहायता वॉइस कॉल / Voice Assistance">📞</span>
@@ -255,7 +254,7 @@ class WhatsAppKisanBot {
         <!-- WhatsApp Chat Body -->
         <div class="whatsapp-chat-body" id="whatsapp-chat-messages">
           <div class="whatsapp-encryption-notice">
-            🔒 यह चैट भारत सरकार के अधिकृत NHAI / Bhoomi Rashi पोर्टल से सुरक्षित है। सभी सूचनाएं वास्तविक एवं प्रमाणित हैं।
+            परियोजनाओं के सर्वे नंबर DHARTI के रिकॉर्ड से बताए जाते हैं। बाकी उत्तर "उदाहरण" के रूप में चिह्नित हैं।
           </div>
 
           <!-- Initial Bot Greeting -->
@@ -263,7 +262,7 @@ class WhatsAppKisanBot {
             <div class="msg-bubble">
               <div class="msg-text">
                 🌾 <strong>नमस्ते किसान बंधु!</strong><br><br>
-                मैं <strong>धरती (DHARTI)</strong> किसान सहायता बॉट हूँ। मैं MoRTH एवं NHAI के आधिकारिक रिकॉर्ड से आपकी भूमि की सटीक जानकारी दे सकता हूँ।<br><br>
+                मैं <strong>धरती (DHARTI)</strong> किसान सहायता बॉट हूँ। मैं DHARTI के रिकॉर्ड से आपकी भूमि की सटीक जानकारी दे सकता हूँ।<br><br>
                 आप अपना <strong>खसरा / सर्वे नंबर</strong> दर्ज करें, अथवा नीचे दिए गए त्वरित प्रश्नों पर क्लिक करें:
               </div>
               <div class="msg-meta">
@@ -328,6 +327,20 @@ class WhatsAppKisanBot {
     this.handleSend();
   }
 
+  /** Asks the server. Returns null when it has no record, so the examples below can answer. */
+  async askServer(text) {
+    if (!/\d/.test(text)) return null;
+    try {
+      const res = await fetch((window.DHARTI_API_URL || "").replace(/\/$/, "") + "/api/assistant/ask", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text })
+      });
+      const body = await res.json();
+      return res.ok && (body.found || /GRV-/i.test(text)) ? body.reply : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
   handleSend() {
     const input = document.getElementById("whatsapp-input-field");
     if (!input) return;
@@ -335,15 +348,16 @@ class WhatsAppKisanBot {
     if (!text) return;
 
     input.value = "";
-    this.appendMessage(text, "sent");
+    this.appendMessage(this.escapeHtml(text), "sent");
 
     // Show simulated typing indicator
     this.showTypingIndicator();
 
-    setTimeout(() => {
+    this.askServer(text).then(reply => {
       this.removeTypingIndicator();
-      this.processQuery(text);
-    }, 700);
+      if (reply) this.appendMessage(this.escapeHtml(reply).replace(/\n/g, "<br>"), "received", reply);
+      else this.processQuery(text);
+    });
   }
 
   appendMessage(text, type, audioText = null) {
@@ -466,7 +480,7 @@ class WhatsAppKisanBot {
     if (greetingRegex.test(cleanQ) && cleanQ.length < 30) {
       const replyHtml = `
         🌾 <strong>नमस्ते किसान बंधु!</strong><br><br>
-        मैं <strong>धरती (DHARTI)</strong> किसान सहायता बॉट हूँ। मैं MoRTH एवं NHAI के आधिकारिक रिकॉर्ड से आपकी भूमि की स्थिति तुरंत बता सकता हूँ।<br><br>
+        मैं <strong>धरती (DHARTI)</strong> किसान सहायता बॉट हूँ। मैं DHARTI के रिकॉर्ड से आपकी भूमि की स्थिति तुरंत बता सकता हूँ।<br><br>
         आप मुझसे क्या पूछ सकते हैं:<br>
         • <strong>सर्वे / खसरा नंबर का स्टेटस</strong> (जैसे <strong>116/1</strong>, <strong>118/2A</strong>, <strong>187/2</strong>)<br>
         • <strong>मुआवजा कब और कितना मिलेगा</strong> (Award &amp; DBT Timeline)<br>
@@ -505,7 +519,7 @@ class WhatsAppKisanBot {
       const icon = isStay ? "⚠️" : "✓";
 
       const replyHtml = `
-        <strong>${icon} सर्वे नं. ${p.survey_no} (${p.village}, ${p.taluk}, ${p.district}):</strong><br><br>
+        <em>उदाहरण (Example data)</em><br><strong>${icon} सर्वे नं. ${p.survey_no} (${p.village}, ${p.taluk}, ${p.district}):</strong><br><br>
         • <strong>खातेदार / स्वामी:</strong> ${p.owner_name || "Not provided"}<br>
         • <strong>कुल स्वीकृत मुआवजा:</strong> <strong>${p.award_amount}</strong><br>
         • <strong>PFMS DBT स्थिति:</strong> ${p.pfms_status}<br>
@@ -590,12 +604,9 @@ class WhatsAppKisanBot {
     if (residualRegex.test(cleanQ)) {
       const replyHtml = `
         📄 <strong>अवशेष भूमि (Residual Land) KCC प्रमाण-पत्र:</strong><br><br>
-        DHARTI स्वचालित रूप से अधिग्रहण के बाद बची हुई भूमि का 'हिस्सा-फणी' डिजिटल प्रमाण-पत्र जारी करता है।<br><br>
-        ✓ यह प्रमाण-पत्र SBI, Canara Bank एवं नाबार्ड किसान क्रेडिट कार्ड (KCC) लोन हेतु 100% मान्य है।<br>
-        ✓ तहसीलदार / CALA की डिजिटल सील व QR कोड युक्त।<br><br>
-        👉 <button class="btn-action btn-primary" onclick="if(window.kisanPortal) { window.kisanPortal.open('116/1'); window.whatsappKisanBot.toggleModal(); }" style="padding:4px 10px; font-size:0.75rem; margin-top:4px;">प्रमाण-पत्र डाउनलोड करें</button>
+        बची हुई भूमि का प्रमाण-पत्र तहसील कार्यालय जारी करता है। KCC लोन के लिए वही प्रमाण-पत्र अपने बैंक में दें।
       `;
-      const voiceText = "अधिग्रहण के बाद बची हुई जमीन का डिजिटल अवशेष प्रमाण पत्र तैयार है जो किसान क्रेडिट कार्ड लोन के लिए पूर्णतः मान्य है।";
+      const voiceText = "बची हुई भूमि का प्रमाण पत्र तहसील कार्यालय से मिलता है।";
       this.appendMessage(replyHtml, "received", voiceText);
       return;
     }
@@ -603,11 +614,10 @@ class WhatsAppKisanBot {
     // 9. Guided Intelligent Fallback
     const safeQ = this.escapeHtml(query);
     const replyHtml = `
-      📋 <strong>सत्यापन अनुरोध प्राप्त हुआ:</strong> "${safeQ}"<br><br>
-      MoRTH एवं NHAI के आधिकारिक रिकॉर्ड से जानकारी प्राप्त करने हेतु कृपया:<br>
+      📋 <strong>यह जानकारी नहीं मिली:</strong> "${safeQ}"<br><br>
+      जानकारी प्राप्त करने हेतु कृपया:<br>
       1. अपना <strong>खसरा / सर्वे नंबर</strong> लिखें (उदा. <strong>116/1</strong>, <strong>118/2A</strong>, <strong>187/2</strong>)<br>
-      2. अथवा '<strong>मुआवजा कब मिलेगा</strong>', '<strong>धारा 3D</strong>', '<strong>कोर्ट स्टे</strong>' या '<strong>KCC लोन</strong>' पूछें।<br><br>
-      📞 राष्ट्रीय किसान टोल-फ्री हेल्पलाइन: <strong>1800-11-9988</strong> पर भी 24x7 संपर्क कर सकते हैं।
+      2. अथवा '<strong>मुआवजा कब मिलेगा</strong>', '<strong>धारा 3D</strong>', '<strong>कोर्ट स्टे</strong>' या '<strong>KCC लोन</strong>' पूछें।
     `;
     const voiceText = "कृपया अपना सही खसरा या सर्वे नंबर दर्ज करें, जैसे 116/1 या 187/2, अथवा मुआवजा नियम पूछें।";
     this.appendMessage(replyHtml, "received", voiceText);

@@ -28,6 +28,8 @@ class MoneyFlowEngine {
 
     this.nodes = [];
     this.pipes = [];
+    this.routes = {};
+    this.live = null;
   }
 
   init(containerId = "money-flow-canvas-container") {
@@ -66,6 +68,74 @@ class MoneyFlowEngine {
 
     this.ctx.scale(dpr, dpr);
     this.buildGraph();
+  }
+
+  /** Real amounts in rupees, or null to go back to the example. */
+  setLive(figures) {
+    this.live = figures;
+    this.isStayVacated = false;
+    this.particles = [];
+    const section = document.getElementById("animated-money-flow-section");
+    if (!section || !this.canvas) return;
+    const title = section.querySelector(".money-flow-main-title");
+    const subtitle = section.querySelector(".money-flow-subtitle");
+    const banner = document.getElementById("money-flow-alert-banner");
+    this.example = this.example || { title: title.innerHTML, subtitle: subtitle.innerHTML, banner: banner.innerHTML, bannerClass: banner.className };
+    if (!figures) {
+      title.innerHTML = this.example.title;
+      subtitle.innerHTML = this.example.subtitle;
+      banner.innerHTML = this.example.banner;
+      banner.className = this.example.bannerClass;
+    } else {
+      const held = figures.held > 0;
+      title.textContent = "Money Flow";
+      subtitle.textContent = "Budget, sanctioned compensation and payments recorded for this project.";
+      banner.className = `money-flow-alert-banner ${held ? "banner-locked" : "banner-unlocked"}`;
+      banner.textContent = held
+        ? `${MoneyFlowEngine.crore(figures.held)} cannot be paid because of court stays.`
+        : "No payment is held up by a court stay.";
+    }
+    this.buildGraph();
+  }
+
+  static crore(inr) {
+    return `₹${(inr / 1e7).toLocaleString("en-IN", { maximumFractionDigits: 2 })} Cr`;
+  }
+
+  useLiveFigures(w, h, [x1, x2, x3]) {
+    const f = this.live;
+    const node = (id, x, y, amount, sub, color, type) => ({ id, name: MoneyFlowEngine.crore(amount), sub, x, y: h * y, val: amount, color, type });
+    this.nodes = [
+      node("allocated", x1, 0.46, f.budget, "Project budget", "#1e3a8a", "source"),
+      node("sanctioned", x2, 0.3, f.sanctioned, "Compensation sanctioned", "#2563eb", "intermediate"),
+      node("unallocated", x2, 0.76, Math.max(f.budget - f.sanctioned, 0), "Not sanctioned yet", "#64748b", "reserve"),
+      node("reached", x3, 0.16, f.paid, "Paid to landowners", "#16a34a", "success"),
+      node("pending", x3, 0.46, f.pending, "Waiting for payment", "#d97706", "pending"),
+      node("litigation", x3, 0.76, f.held, "Held by court stays", f.held > 0 ? "#dc2626" : "#64748b", f.held > 0 ? "bottleneck" : "reserve")
+    ];
+    const pipe = (from, to, color, amount) => ({ from, to, color, type: amount > 0 ? "normal" : "static" });
+    this.pipes = [
+      pipe("allocated", "sanctioned", "rgba(37, 99, 235, 0.45)", f.sanctioned),
+      pipe("allocated", "unallocated", "rgba(100, 116, 139, 0.25)", 0),
+      pipe("sanctioned", "reached", "rgba(22, 163, 74, 0.55)", f.paid),
+      pipe("sanctioned", "pending", "rgba(217, 119, 6, 0.4)", f.pending),
+      pipe("sanctioned", "litigation", "rgba(220, 38, 38, 0.35)", f.held)
+    ];
+    this.routes = {
+      reached: ["allocated", "sanctioned", "reached"],
+      pending: ["allocated", "sanctioned", "pending"],
+      litigation: ["allocated", "sanctioned", "litigation"],
+      unallocated: ["allocated", "unallocated"]
+    };
+  }
+
+  /** Picks a branch in proportion to the money on it. */
+  liveBranch() {
+    const f = this.live;
+    const shares = [["reached", f.paid], ["pending", f.pending], ["litigation", f.held]];
+    let point = Math.random() * shares.reduce((total, [, amount]) => total + amount, 0);
+    const hit = shares.find(([, amount]) => (point -= amount) < 0);
+    return hit ? hit[0] : null;
   }
 
   buildGraph() {
@@ -159,8 +229,17 @@ class MoneyFlowEngine {
       }
     ];
 
+    // Where a particle can travel, as the nodes it passes
+    this.routes = {
+      reached: ["allocated", "sanctioned", "disbursed", "reached"],
+      litigation: ["allocated", "sanctioned", "disbursed", "litigation"],
+      pending: ["allocated", "sanctioned", "pending"],
+      unallocated: ["allocated", "unallocated"]
+    };
+    if (this.live) this.useLiveFigures(w, h, [col1X, (col1X + col4X) / 2, col4X]);
+
     // Pipes / Connections
-    this.pipes = [
+    if (!this.live) this.pipes = [
       { from: "allocated", to: "sanctioned", flowRate: 1.0, color: "rgba(37, 99, 235, 0.45)", type: "normal" },
       { from: "allocated", to: "unallocated", flowRate: 0.3, color: "rgba(100, 116, 139, 0.25)", type: "static" },
       { from: "sanctioned", to: "disbursed", flowRate: 0.8, color: "rgba(5, 150, 105, 0.45)", type: "normal" },
@@ -174,8 +253,9 @@ class MoneyFlowEngine {
     if (!this.isRunning) return;
 
     // Decide which branch to inject
-    const rand = Math.random();
-    let targetBranch = "reached"; // default bulk flow
+    const rand = this.live ? this.liveBranch() : Math.random();
+    if (rand === null) return; // no money recorded, so nothing moves
+    let targetBranch = typeof rand === "string" ? rand : "reached"; // default bulk flow
     if (rand < 0.22) {
       targetBranch = "litigation"; // goes to court stay
     } else if (rand < 0.35) {
@@ -254,45 +334,15 @@ class MoneyFlowEngine {
 
       p.progress += p.speed;
 
-      // Calculate path according to targetBranch
-      let startPt = getNode("allocated");
-      let endPt = null;
-
-      if (p.targetBranch === "unallocated") {
-        endPt = getNode("unallocated");
-      } else if (p.targetBranch === "pending") {
-        endPt = getNode("pending");
-      } else if (p.targetBranch === "reached") {
-        endPt = getNode("reached");
-      } else if (p.targetBranch === "litigation") {
-        endPt = getNode("litigation");
-      }
-
-      // 3-Stage Exact Bézier interpolation
-      if (p.progress <= 0.4) {
-        // Stage 1: Allocated -> Sanctioned (or Unallocated)
-        const localT = p.progress / 0.4;
-        const target = (p.targetBranch === "unallocated") ? getNode("unallocated") : getNode("sanctioned");
-        const cpX = (startPt.x + target.x) / 2;
-        p.x = cubicBezier(startPt.x, cpX, cpX, target.x, localT);
-        p.y = cubicBezier(startPt.y, startPt.y, target.y, target.y, localT);
-      } else if (p.progress <= 0.7 && p.targetBranch !== "unallocated") {
-        // Stage 2: Sanctioned -> Disbursed (or Pending)
-        const localT = (p.progress - 0.4) / 0.3;
-        const target = (p.targetBranch === "pending") ? getNode("pending") : getNode("disbursed");
-        const fromNode = getNode("sanctioned");
-        const cpX = (fromNode.x + target.x) / 2;
-        p.x = cubicBezier(fromNode.x, cpX, cpX, target.x, localT);
-        p.y = cubicBezier(fromNode.y, fromNode.y, target.y, target.y, localT);
-      } else if (p.targetBranch !== "unallocated" && p.targetBranch !== "pending") {
-        // Stage 3: Disbursed -> Final (Reached or Litigation)
-        const localT = (p.progress - 0.7) / 0.3;
-        const fromNode = getNode("disbursed");
-        const target = (p.targetBranch === "litigation") ? getNode("litigation") : getNode("reached");
-        const cpX = (fromNode.x + target.x) / 2;
-        p.x = cubicBezier(fromNode.x, cpX, cpX, target.x, localT);
-        p.y = cubicBezier(fromNode.y, fromNode.y, target.y, target.y, localT);
-      }
+      // Equal time on every segment, along the same curve as the pipe
+      const path = this.routes[p.targetBranch];
+      const along = Math.min(p.progress, 0.9999) * (path.length - 1);
+      const from = getNode(path[Math.floor(along)]);
+      const to = getNode(path[Math.floor(along) + 1]);
+      const cpX = (from.x + to.x) / 2;
+      p.x = cubicBezier(from.x, cpX, cpX, to.x, along % 1);
+      p.y = cubicBezier(from.y, from.y, to.y, to.y, along % 1);
+      const endPt = getNode(path[path.length - 1]);
 
       // Check for completion or litigation bottleneck trap
       if (p.progress >= 1.0) {
@@ -347,7 +397,7 @@ class MoneyFlowEngine {
 
     // 2. Draw Litigation Hazard Lock if stay active
     const litNode = getNode("litigation");
-    if (litNode && !this.isStayVacated) {
+    if (litNode && litNode.type === "bottleneck") {
       ctx.save();
       // Pulsing red danger glow
       const time = Date.now() * 0.004;

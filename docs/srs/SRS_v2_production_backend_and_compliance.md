@@ -1,6 +1,6 @@
 # SRS v2.0 - Production Backend, Compliance & Multi-Sector Architecture (PS 26016)
 
-**Status:** Implemented, updated in v0.37.0
+**Status:** Implemented, updated in v0.38.0
 **Owner Department:** Department of Land Resources (DoLR), Ministry of Rural Development
 
 ## 1. Functional Requirements (PS 26016 Alignment)
@@ -20,6 +20,9 @@
 - **FR-CASE-UI-01 (Case Record Window):** Signed-in officers import records, record each statutory step, see what blocks the next stage, and open the live project on the dashboard.
 - **FR-GRV-01 (Grievances):** Anyone can file a grievance on a project and track it with its reference and phone number. District officers reply; one with no reply after 15 days raises an alert.
 - **FR-FIELD-02 (Survey Conflicts):** A survey taken before the parcel changed on the server is kept as a conflict until a CALA or District Collector accepts or rejects it.
+- **FR-PRED-01 (Delay Forecast):** For each open case the system forecasts the end of the stage and of the case, grades the delay risk with reasons, and raises an alert before a legal limit is likely to be missed. It states whether finished cases or department targets were used.
+- **FR-BOT-01 (Assistant):** Landowners get parcel and grievance status from the database on the website and, when configured, on WhatsApp. No names or bank details are given.
+- **FR-LGD-01 (District Codes):** With the Local Government Directory loaded, proposals must use a listed district and projects carry its codes.
 - **NFR-LOAD-01 (Simultaneous Requests):** Requests beyond the database connection limit wait up to 20 seconds, then get HTTP 503. They never block the others.
 - **FR-FIELD-01 (Offline Field Sync):** IndexedDB mobile queue with GPS capture, `client_uuid` idempotency keys, and server-side conflict detection.
 - **FR-AUDIT-01 (Append-Only Hash Chain):** Persistent DB `audit_log` chained with RFC 6234 SHA-256 digests and tamper verification endpoint (`/api/audit/verify`) for auditors, the ministry and administrators. A locked `audit_head` row orders simultaneous writers and exposes deleted entries; PostgreSQL triggers block changes.

@@ -27,7 +27,7 @@ REPLY_DAYS = 15  # the department's own target, not a date set by an Act
 GRIEVANCE_OFFICERS = ("CALA", "DISTRICT_COLLECTOR", "REHAB_OFFICER", "STATE_REVENUE", "MINISTRY_DOLR")
 
 
-def _phone(value: str) -> str:
+def normalize_phone(value: str) -> str:
     digits = "".join(c for c in value if c.isdigit())
     if len(digits) == 12 and digits.startswith("91"):
         digits = digits[2:]
@@ -46,14 +46,14 @@ class GrievanceRequest(BaseModel):
     category: str = Field(min_length=3, max_length=128)
     description: str = Field(min_length=10, max_length=4000)
 
-    _check_phone = field_validator("phone")(_phone)
+    _check_phone = field_validator("phone")(normalize_phone)
 
 
 class TrackRequest(BaseModel):
     grievance_ref: str = Field(max_length=32)
     phone: str = Field(max_length=20)
 
-    _check_phone = field_validator("phone")(_phone)
+    _check_phone = field_validator("phone")(normalize_phone)
 
 
 class ReplyRequest(BaseModel):

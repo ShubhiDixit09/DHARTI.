@@ -11,6 +11,9 @@ persistent SHA-256 audit chain integrity & tamper detection, and honest probes.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import hmac
+import json
 import math
 import os
 import subprocess
@@ -18,7 +21,7 @@ import sys
 import tempfile
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -47,13 +50,14 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from backend import alerts  # noqa: E402
+from backend import alerts, assistant  # noqa: E402
 from backend.alerts import scan_statutory_alerts  # noqa: E402
 from backend.audit import verify_audit_chain  # noqa: E402
 from backend.config import settings  # noqa: E402
-from backend.db.models import Alert, AuditLogEntry, CitizenGrievance, NotificationQueue, Parcel, Payment  # noqa: E402
+from backend.db.models import Alert, AuditLogEntry, CitizenGrievance, LgdDistrict, NotificationQueue, Parcel, Payment, Proposal  # noqa: E402
 from backend.db.seed import seed_database  # noqa: E402
 from backend.db.session import REQUEST_CONNECTIONS, SessionLocal, engine, init_db  # noqa: E402
+from backend.forecast import forecast, stage_durations  # noqa: E402
 from backend.imports import polygon_area_sqm  # noqa: E402
 from backend.lifecycle import IST, add_months  # noqa: E402
 from backend.main import app  # noqa: E402
@@ -923,6 +927,109 @@ def test_officer_closes_a_field_survey_conflict(client: TestClient):
     decision = {"decision": "ACCEPTED", "reason": "Checked against the site photo"}
     assert client.post(url, json=decision, headers=headers).json()["sync_status"] == "ACCEPTED"
     assert client.post(url, json=decision, headers=headers).status_code == 409
+
+
+def test_delay_forecast_learns_from_finished_cases(client: TestClient):
+    case = _Acquisition(client, "STATE_ACT")
+    view = case.lifecycle()["forecast"]
+    assert view["risk"] == "LOW" and view["basis"].startswith("Department targets")
+    with SessionLocal() as db:
+        proposal = db.query(Proposal).filter_by(docket_id=case.docket).one()
+        usual = {("STATE_ACT", "PRELIM_NOTICE"): [100.0, 120.0, 400.0]}
+        learned = forecast(db, proposal, usual)
+        expected = datetime.now(IST) + timedelta(days=120)
+        assert abs((date.fromisoformat(learned["stage_done_by"]) - expected.date()).days) <= 1
+        assert learned["basis"].startswith("1 of ")
+        assert ("STATE_ACT", "SCRUTINY") in stage_durations(db)
+
+    highway = _Acquisition(client, "NH_ACT_1956")
+    _import(client, "ror-csv", "survey_number,area_sqm\nF1,1000\n", highway.project)
+    highway.notify("PRELIMINARY", 300)
+    highway.approve()
+    highway.approve()
+    view = highway.lifecycle()["forecast"]  # a 365-day target with 65 days left
+    assert view["risk"] == "HIGH" and "after its legal limit" in view["reasons"][0]
+    with SessionLocal() as db:
+        scan_statutory_alerts(db)
+        assert db.query(Alert).filter_by(alert_type="DELAY_RISK", project_id=highway.project, status="OPEN").count() == 1
+    ranked = client.get("/api/forecasts", headers=highway.auth).json()["forecasts"]
+    assert ranked[0]["risk"] == "HIGH" and highway.project in [v["project_id"] for v in ranked]
+    highway.record("court-stays", case_ref="WP 7/2026", court_name="High Court", stayed_from=_days_ago(5))
+    assert highway.lifecycle()["forecast"]["closes_by"] is None
+
+
+def test_assistant_and_whatsapp_answer_from_the_database(client: TestClient, monkeypatch):
+    client.cookies.clear()
+    _import(client, "ror-csv", "survey_number,area_sqm,owners,sanctioned_amount_inr\n777/2A,1250,Secret Name,1234567\n")
+    client.cookies.clear()
+    said = client.post("/api/assistant/ask", json={"text": "Sy No. 777/2a का मुआवजा?"}).json()
+    assert said["found"] and "12,34,567" in said["reply"] and "Secret" not in said["reply"]
+    assert client.post("/api/assistant/ask", json={"text": "999999/9"}).json()["found"] is False
+
+    filed = client.post("/api/grievances", json={
+        "project_id": "SYN-HWY-KA-001", "applicant_name": "Sita", "phone": "9123456780", "category": "Payment",
+        "description": "My payment has not arrived."}).json()
+    ref = filed["grievance_ref"]
+    assert client.post("/api/assistant/ask", json={"text": ref}).json()["found"] is False  # no proof of the phone
+
+    sent = []
+
+    def fake_post(url, **kwargs):
+        sent.append(kwargs["json"])
+        return httpx.Response(200, request=httpx.Request("POST", url))
+
+    live = dataclasses.replace(
+        settings, whatsapp_api_url="https://example.org/messages", whatsapp_token="t", whatsapp_app_secret="s", whatsapp_verify_token="v"
+    )
+    monkeypatch.setattr(alerts, "settings", live)
+    monkeypatch.setattr(assistant, "settings", live)
+    monkeypatch.setattr(alerts.httpx, "post", fake_post)
+    hook = "/api/whatsapp/webhook"
+    hub = {"hub.mode": "subscribe", "hub.challenge": "42"}
+    assert client.get(hook, params={**hub, "hub.verify_token": "v"}).text == "42"
+    assert client.get(hook, params={**hub, "hub.verify_token": "x"}).status_code == 403
+
+    def message(mid, sender):
+        item = {"id": mid, "from": sender, "type": "text", "text": {"body": f"{ref} ?"}}
+        return json.dumps({"entry": [{"changes": [{"value": {"messages": [item]}}]}]}).encode()
+
+    def post(body):
+        sign = "sha256=" + hmac.new(b"s", body, hashlib.sha256).hexdigest()
+        return client.post(hook, content=body, headers={"X-Hub-Signature-256": sign}).status_code
+
+    assert client.post(hook, content=message("m1", "919123456780")).status_code == 403
+    assert post(message("m1", "919123456780")) == 200
+    assert post(message("m1", "919123456780")) == 200  # sent again by Meta
+    assert post(message("m2", "919000000000")) == 200
+    replies = [m for m in sent if "messaging_product" in m]
+    assert [m["to"] for m in replies] == ["919123456780", "919000000000"]
+    assert ref in replies[0]["text"]["body"] and ref not in replies[1]["text"]["body"]
+
+
+def test_district_directory_checks_proposals(client: TestClient):
+    auth = _auth_header(_login(client, "admin@dharti.local", "TestAdmin#2026"))
+
+    def upload(text):
+        return client.post("/api/places/districts/import", headers=auth, files={"file": ("d.csv", text)})
+
+    head = "State Code,State Name (In English),District Code,District Name (In English)\n"
+    assert upload(head + "29,Karnataka,x,Bengaluru Rural\n").status_code == 422
+    assert upload("a,b\n1,2\n").status_code == 422
+    assert client.get("/api/places/districts").json()["districts"] == []
+    try:
+        loaded = upload(head + "29,Karnataka,999,Bengaluru Rural\n24,Gujarat,998,Bharuch\n")
+        assert loaded.status_code == 201 and loaded.json()["projects_matched"] >= 1
+        case = _Acquisition(client, "STATE_ACT")
+        listed = client.get("/api/projects", headers=auth).json()["projects"]
+        assert next(p for p in listed if p["project_id"] == case.project)["district_lgd_code"] == 999
+        wrong = {"project_name": "Road", "sector": "HIGHWAY", "statutory_act": "STATE_ACT", "requiring_body": "Agency",
+                 "sponsoring_ministry": "Ministry", "state": "Karnataka", "district": "Bangalor", "alignment_length_km": 1,
+                 "target_area_ha": 1, "budget_cr": 1}
+        assert client.post("/api/proposals/submit", json=wrong, headers=auth).status_code == 422
+    finally:
+        with SessionLocal() as db:
+            db.query(LgdDistrict).delete()
+            db.commit()
 
 
 def test_seeded_paid_totals_match_payments(client: TestClient):

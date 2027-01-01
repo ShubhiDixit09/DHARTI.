@@ -11099,7 +11099,7 @@ body.map-fullscreen-active .panel-card.map-card-expanded-fullscreen {
 .cw-scroll { overflow-x: auto; }
 
 /* Example advisories and stage badges describe the demo corridor, not a live case */
-.live-case .role-advisory-bar, .live-case .step-badge, .live-case #card-chart-velocity,
+.live-case .step-badge, .live-case #btn-money-flow-vacate, .live-case #card-chart-velocity .chart-badge,
 .live-case .chart-card-footer, .live-case #card-chart-national .chart-badge { display: none; }
 
 .example-data-note { margin: 0 0 12px; padding: 6px 10px; border: 1px solid #f59e0b; border-radius: 6px; background: #fffbeb; color: #92400e; font-weight: 600; }
@@ -11108,3 +11108,10 @@ body.map-fullscreen-active .panel-card.map-card-expanded-fullscreen {
 .kisan-track-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; margin-top: 12px; }
 .kisan-track-form label { flex: 1 1 140px; font-size: 0.8rem; }
 .kisan-track-form input { width: 100%; }
+
+.risk-list { max-height: 100%; overflow-y: auto; margin: 0; padding: 0; list-style: none; }
+.risk-list li { padding: 8px 0; border-bottom: 1px solid var(--border-light, #e2e8f0); font-size: 0.84rem; }
+.risk-tag { display: inline-block; min-width: 64px; margin-right: 6px; padding: 1px 8px; border-radius: 4px; font-size: 0.72rem; font-weight: 700; text-align: center; }
+.risk-HIGH { background: #fee2e2; color: #991b1b; }
+.risk-MEDIUM { background: #fef3c7; color: #92400e; }
+.risk-LOW { background: #dcfce7; color: #166534; }

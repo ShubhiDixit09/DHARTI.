@@ -71,6 +71,8 @@ from backend.db.models import (
 from backend.db.seed import ensure_bootstrap_admin, seed_database
 from backend.db.session import SessionLocal, get_db, init_db
 from backend.imports import import_geojson, import_kml, import_pfms_csv, import_ror_csv
+from backend.assistant import router as assistant_router
+from backend.places_api import find_district, router as places_router
 from backend.grievance_api import router as grievance_router
 from backend.lifecycle import as_utc
 from backend.lifecycle_api import authorized_project, router as lifecycle_router
@@ -333,6 +335,8 @@ def _serialize_project(db: Session, p: Project) -> Dict[str, Any]:
         "state": p.state,
         "district": p.district,
         "taluk": p.taluk,
+        "state_lgd_code": p.state_lgd_code,
+        "district_lgd_code": p.district_lgd_code,
         "alignment_length_km": p.alignment_length_km,
         "target_area_ha": p.target_area_ha,
         "notified_area_ha": p.notified_area_ha,
@@ -576,6 +580,8 @@ def register_user(
 
 app.include_router(lifecycle_router)
 app.include_router(grievance_router)
+app.include_router(assistant_router)
+app.include_router(places_router)
 
 
 # ---------------------------------------------------------------------------
@@ -786,6 +792,7 @@ def submit_proposal(
     resolved_district = (payload.district or payload.districts or "").strip()
     if not resolved_district:
         raise HTTPException(status_code=422, detail="district is required.")
+    find_district(db, payload.state, resolved_district)
     resolved_corridor = (payload.corridor_code or payload.highway_no or "").strip()
     prop = Proposal(
         docket_id=docket_id,

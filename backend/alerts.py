@@ -31,6 +31,7 @@ from backend.db.models import (
     User,
 )
 from backend.db.session import SessionLocal, engine
+from backend.forecast import forecast, stage_durations
 from backend.lifecycle import IST, as_utc, refresh_deadline
 
 
@@ -307,6 +308,30 @@ def scan_statutory_alerts(db: Session) -> Dict[str, int]:
         ):
             created += 1
 
+    # 7. Cases likely to miss a legal limit that has not passed yet
+    durations = stage_durations(db)
+    for p in proposals:
+        view = forecast(db, p, durations)
+        if view["risk"] != "HIGH" or not view["legal_limit"] or not view["stage_done_by"]:
+            continue
+        if view["legal_limit"] < str(now.astimezone(IST).date()):
+            continue  # already reported as a breach
+        if _ensure_alert(
+            db,
+            seen,
+            dedup_key=f"DELAY_RISK:{p.docket_id}:{p.current_stage}",
+            alert_type="DELAY_RISK",
+            severity="WARNING",
+            title=f"Likely to miss the legal limit: {p.docket_id}",
+            message=f"{p.project_name}: {' '.join(view['reasons'])} Legal limit {view['legal_limit']}.",
+            entity_type="PROPOSAL",
+            entity_id=p.docket_id,
+            project_id=p.project_id,
+            state=p.state,
+            district=p.district,
+        ):
+            created += 1
+
     resolved = 0
     for alert in db.query(Alert).filter(Alert.status != "RESOLVED"):
         if alert.dedup_key not in seen:
@@ -375,7 +400,18 @@ def _send_sms(item: NotificationQueue) -> None:
     ).raise_for_status()
 
 
-SENDERS = {"EMAIL": _send_email, "SMS_DLT": _send_sms, "IN_APP": lambda item: None}
+def _send_whatsapp(item: NotificationQueue) -> None:
+    if not (settings.whatsapp_api_url and settings.whatsapp_token):
+        raise _NotConfigured("WHATSAPP_API_URL and WHATSAPP_TOKEN are not configured.")
+    httpx.post(
+        settings.whatsapp_api_url,
+        json={"messaging_product": "whatsapp", "to": item.recipient, "type": "text", "text": {"body": item.body[:4096]}},
+        headers={"Authorization": f"Bearer {settings.whatsapp_token}"},
+        timeout=10.0,
+    ).raise_for_status()
+
+
+SENDERS = {"EMAIL": _send_email, "SMS_DLT": _send_sms, "WHATSAPP": _send_whatsapp, "IN_APP": lambda item: None}
 
 
 def dispatch_pending_notifications(db: Session, limit: int = 50) -> Dict[str, int]:
@@ -415,6 +451,11 @@ def dispatch_pending_notifications(db: Session, limit: int = 50) -> Dict[str, in
         counts["processed"] += 1
         db.commit()
     return counts
+
+
+def send_queued() -> None:
+    with SessionLocal() as db:
+        dispatch_pending_notifications(db)
 
 
 def run_scheduled_alerts() -> None:

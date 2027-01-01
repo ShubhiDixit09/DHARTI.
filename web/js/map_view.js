@@ -195,6 +195,14 @@ class MapView {
 
     osmStreet.addTo(this.map);
 
+    // ISRO Bhuvan overlay, off until the user turns it on
+    const bhuvan = L.tileLayer.wms("https://bhuvan-vec1.nrsc.gov.in/bhuvan/gwc/service/wms/?", {
+      layers: "india3", format: "image/png", transparent: true, version: "1.1.1",
+      attribution: '<a href="https://bhuvan.nrsc.gov.in">Bhuvan, NRSC/ISRO</a>'
+    });
+    bhuvan.once("tileerror", () => window.app.showNotification("Bhuvan is not answering. The base map still works.", "warning"));
+    L.control.layers(null, { "Bhuvan (ISRO)": bhuvan }, { position: "bottomleft" }).addTo(this.map);
+
     // National Projects Layer Group (attached to map when zoomed out)
     this.nationalMarkersLayer = L.layerGroup();
 

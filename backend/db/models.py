@@ -99,6 +99,9 @@ class Project(Base):
     notified_area_ha: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     acquired_area_ha: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     budget_cr: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    # Local Government Directory codes, once the directory is loaded
+    state_lgd_code: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    district_lgd_code: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     center_lat: Mapped[float] = mapped_column(Float, nullable=False, default=20.5937)
     center_lon: Mapped[float] = mapped_column(Float, nullable=False, default=78.9629)
     alignment_wkt: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -509,7 +512,7 @@ class NotificationQueue(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     alert_id: Mapped[Optional[int]] = mapped_column(ForeignKey("alerts.id", ondelete="SET NULL"), nullable=True)
-    channel: Mapped[str] = mapped_column(String(32), nullable=False)  # IN_APP, EMAIL, SMS_DLT
+    channel: Mapped[str] = mapped_column(String(32), nullable=False)  # IN_APP, EMAIL, SMS_DLT, WHATSAPP
     recipient: Mapped[str] = mapped_column(String(255), nullable=False)
     subject: Mapped[str] = mapped_column(String(255), nullable=False)
     body: Mapped[str] = mapped_column(Text, nullable=False)
@@ -519,6 +522,24 @@ class NotificationQueue(Base):
     next_retry_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class InboundMessage(Base):
+    """WhatsApp messages already answered."""
+
+    __tablename__ = "inbound_messages"
+
+    message_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class LgdDistrict(Base):
+    __tablename__ = "lgd_districts"
+
+    district_code: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    district_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    state_code: Mapped[int] = mapped_column(Integer, nullable=False)
+    state_name: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
 
 
 class IngestionJob(Base):

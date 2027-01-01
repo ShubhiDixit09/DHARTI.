@@ -22,6 +22,7 @@ from backend.db.models import (
     Award,
     CourtStay,
     Household,
+    LgdDistrict,
     ObjectionGrievance,
     Parcel,
     Payment,
@@ -291,6 +292,14 @@ def ensure_project(db: Session, proposal: Proposal) -> None:
     """Scrutiny approval opens the project that parcels, notices and awards belong to."""
     if proposal.project_id:
         return
+    place = (
+        db.query(LgdDistrict)
+        .filter(
+            func.lower(LgdDistrict.state_name) == proposal.state.lower(),
+            func.lower(LgdDistrict.district_name) == proposal.district.lower(),
+        )
+        .first()
+    )
     project = Project(
         project_id=proposal.docket_id.replace("REQ-", "PRJ-", 1),
         project_name=proposal.project_name,
@@ -305,6 +314,8 @@ def ensure_project(db: Session, proposal: Proposal) -> None:
         alignment_length_km=proposal.alignment_length_km,
         target_area_ha=proposal.target_area_ha,
         budget_cr=proposal.budget_cr,
+        state_lgd_code=place.state_code if place else None,
+        district_lgd_code=place.district_code if place else None,
         data_origin="PROPOSAL",
         is_synthetic=False,
     )

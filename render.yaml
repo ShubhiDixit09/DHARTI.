@@ -43,6 +43,14 @@ services:
         sync: false
       - key: SMTP_FROM
         sync: false
+      - key: WHATSAPP_API_URL
+        sync: false
+      - key: WHATSAPP_TOKEN
+        sync: false
+      - key: WHATSAPP_APP_SECRET
+        sync: false
+      - key: WHATSAPP_VERIFY_TOKEN
+        sync: false
       - key: GDRIVE_WEBHOOK_URL
         sync: false
       - key: DHARTI_VAULT_SECRET
